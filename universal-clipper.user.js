@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         万能剪藏 · Universal Clipper
 // @namespace    https://github.com/BErrybearl/UniversalClipper
-// @version      1.4.0
+// @version      1.5.0
 // @description  通用网页剪藏：一键把文章、社区帖、文档、论坛内容转为本地 Markdown（含完整元数据与图片本地化）。内置站点适配器，可扩展。
 // @author       BErrybearl
 // @match        *://*/*
@@ -67,7 +67,6 @@
     maxImageKB: 1200,          // 单图超过则保留链接而非内联
     imageConcurrency: 4,
     localizeTimeout: 20000,
-    saveSubfolder: '剪藏',
 
     // 元数据
     frontmatter: true,
@@ -140,15 +139,29 @@
     try { return new URL(u, location.href).href; } catch (e) { return u; }
   }
 
+  function imageSrc(url) {
+    return (url || '').replace(/ /g,'%20').replace(/\(/g,'%28').replace(/\)/g,'%29');
+  }
+
+  function responsiveImages(img) {
+    const sets = [img.getAttribute('srcset'), img.getAttribute('data-srcset'),
+      ...[...(img.closest('picture')?.querySelectorAll('source') || [])].map(s=>s.getAttribute('srcset'))];
+    return sets.filter(Boolean).flatMap(set => set.startsWith('data:') ? [] : set.split(','))
+      .map(item => item.trim().match(/^(\S+)(?:\s+(\d+(?:\.\d+)?)([wx]))?$/))
+      .filter(Boolean).sort((a,b) => (Number(b[2]) || 1) - (Number(a[2]) || 1)).map(item=>item[1]);
+  }
+
   function absAllUrls(root) {
     if (!root) return root;
     root.querySelectorAll('img').forEach(el => {
-      const lazy = el.getAttribute('data-src') || el.getAttribute('data-original') || el.getAttribute('data-lazy-src');
-      const src = lazy || el.getAttribute('src') || el.currentSrc;
+      const lazy = el.getAttribute('data-original') || el.getAttribute('data-src') ||
+        el.getAttribute('data-lazy-src') || el.getAttribute('data-actualsrc');
+      const src = lazy || el.getAttribute('src') || el.currentSrc || responsiveImages(el)[0];
       if (src) el.setAttribute('src', absUrl(src));
-      // Export the resolved image, not a responsive alternative that bypasses localization.
-      el.removeAttribute('srcset');
-      ['data-src','data-original','data-lazy-src','loading'].forEach(a => el.removeAttribute(a));
+      const alternatives = responsiveImages(el).map(absUrl).filter(u=>/^https?:/i.test(u));
+      if (alternatives.length) el.setAttribute('data-uclip-image-candidates',JSON.stringify(alternatives));
+      el.closest('picture')?.querySelectorAll('source').forEach(source=>source.remove());
+      ['srcset','data-srcset','data-src','data-original','data-lazy-src','data-actualsrc','loading'].forEach(a => el.removeAttribute(a));
     });
     root.querySelectorAll('a[href]').forEach(el => el.setAttribute('href', absUrl(el.getAttribute('href'))));
     return root;
@@ -156,6 +169,10 @@
 
   function yamlStr(s) {
     return JSON.stringify(String(s == null ? '' : s).replace(/\r?\n/g,' ').trim());
+  }
+
+  function pathOf(u) {
+    try { return new URL(u,location.href).pathname; } catch { return ''; }
   }
 
   function hostOf(u) {
@@ -249,6 +266,24 @@
 
   function cleanContent(el, adapter) {
     const clean = el.cloneNode(true);
+    if (adapter?.name === '微信公众号') {
+      clean.querySelectorAll('mpvoice, qqmusic, wx-audio, audio, [data-voiceid]').forEach(audio => {
+        const note = document.createElement('p');
+        const label = audio.getAttribute('name') || audio.getAttribute('data-name') ||
+          audio.getAttribute('title') || audio.textContent.trim() || '正文音频';
+        const byline = audio.getAttribute('singer') || audio.getAttribute('author');
+        const url = absUrl(audio.getAttribute('src') || audio.getAttribute('data-src') ||
+          audio.querySelector('source[src]')?.getAttribute('src'));
+        note.textContent = '音频：' + label + (byline ? ' · ' + byline : '');
+        if (/^https?:/i.test(url)) {
+          const link = document.createElement('a'); link.href = url; link.textContent = '播放原音频';
+          note.append(' · ', link);
+        } else {
+          note.append('（请在原文播放）');
+        }
+        audio.replaceWith(note);
+      });
+    }
     removeNoise(clean, adapter);
     absAllUrls(clean);
     return clean;
@@ -299,6 +334,17 @@
       const clean = cleanContent(holder, adapter);
       if (textLen(clean) >= 20) return { el: clean, via: 'selection', confidence: 1, warnings: [] };
     }
+    if (mode && typeof mode === 'object') {
+      const choices = mode.type === 'thread' ? scene.thread : scene.candidates;
+      const chosen = choices?.filter(entry => mode.entries.some(item =>
+        item.id === entry.id && item.node === entry.node && entry.node.isConnected)) || [];
+      if (!chosen.length || chosen.length !== mode.entries.length) return null;
+      if (mode.type === 'thread') return {
+        entries: chosen, via: 'thread', confidence: 0.95,
+        warnings: ['串文只包含已选中的同作者可见帖子，请核对是否有未加载的后续。']
+      };
+      return detailResult(chosen[0], adapter, 'candidate');
+    }
     if (scene.collection && mode === 'auto') return null;
     const useSource = mode === 'collection' || scene.postId || adapter?.name !== '雪球';
     if (useSource && typeof adapter?.source === 'function') {
@@ -313,8 +359,9 @@
     if (mode === 'collection') return null;
     if (scene.detail) {
       if (!scene.node) return null;
-      return { el: cleanContent(scene.node, adapter), via: 'detail', confidence: 0.95, warnings: [] };
+      return detailResult(scene, adapter, 'detail');
     }
+    if (scene.strict) return null;
     const bestFrom = (sel, min) => {
       let nodes;
       try { nodes = [...document.querySelectorAll(sel)].filter(el => !isNoiseElement(el)); }
@@ -432,7 +479,7 @@
         case 'HR': out.push('\n\n---\n\n'); break;
 
         case 'IMG': {
-          const src = (c.getAttribute('src') || '').replace(/ /g,'%20').replace(/\(/g,'%28').replace(/\)/g,'%29');
+          const src = imageSrc(c.getAttribute('src'));
           const alt = escapeMd((c.getAttribute('alt') || '').trim());
           const title = (c.getAttribute('title') || '').trim().replace(/"/g,'\\"');
           if (src) out.push(`\n\n![${alt}](${src}${title ? ' "' + title + '"' : ''})\n\n`);
@@ -590,8 +637,8 @@
 
     m.author = m.author
       || (scope !== document && adapterMeta?.author)
-      || og('article:author')
-      || firstText(document, [
+      || (scope === document && og('article:author'))
+      || firstText(scope, [
         'meta[name="author"]', 'meta[property="article:author"]',
         '[rel="author"]', '.author-name', '.author', '.byline', '.post-author',
         '[itemprop="author"] [itemprop="name"]'
@@ -607,7 +654,7 @@
       || (scope !== document && adapterMeta?.datePublished)
       || firstText(document, ['meta[property="article:published_time"]',
                               'meta[name="publishdate"]', 'meta[itemprop="datePublished"]'])
-      || firstText(document, ['time[datetime]', 'time']);
+      || firstText(scope, ['time[datetime]', 'time']);
     m.dateModified = m.dateModified
       || firstText(document, ['meta[property="article:modified_time"]']);
 
@@ -615,8 +662,8 @@
       if (value && !m[key]) m[key] = value;
     }
 
-    m.url = location.href;
-    m.domain = hostOf(location.href);
+    m.url = m.url || location.href;
+    m.domain = hostOf(m.url);
     return m;
   }
 
@@ -663,12 +710,13 @@
    * ================================================================== */
 
   function guessExt(ct, url) {
-    const u = (url || '').split('?')[0];
-    const m = u.match(/\.(jpe?g|png|gif|webp|svg|avif)$/i);
-    if (m) return '.' + m[1].toLowerCase().replace('jpeg', 'jpg');
     const map = { 'image/jpeg':'jpg', 'image/jpg':'jpg', 'image/png':'png', 'image/gif':'gif',
-                  'image/webp':'webp', 'image/svg+xml':'svg', 'image/avif':'avif' };
-    return '.' + (map[(ct || '').toLowerCase()] || 'jpg');
+      'image/webp':'webp', 'image/svg+xml':'svg', 'image/avif':'avif', 'image/tiff':'tif',
+      'image/x-icon':'ico', 'image/vnd.microsoft.icon':'ico', 'image/apng':'apng',
+      'image/bmp':'bmp', 'image/heic':'heic', 'image/jxl':'jxl' };
+    const subtype = /^image\/([a-z0-9]+)$/i.exec(ct)?.[1];
+    const ext = /\.(jpe?g|png|gif|webp|svg|avif)$/i.exec(url.split('?')[0])?.[1];
+    return '.' + (map[ct] || subtype || ext || 'img').toLowerCase();
   }
 
   function fetchBlob(url, timeout) {
@@ -683,7 +731,8 @@
           if (!r.response || !(r.response instanceof Blob || r.response instanceof ArrayBuffer)) {
             return reject(new Error('response is not binary'));
           }
-          const blob = r.response instanceof Blob ? r.response : new Blob([r.response],{type});
+          const blob = r.response instanceof Blob && r.response.type === type ? r.response :
+            new Blob([r.response],{type});
           if (!blob.size) return reject(new Error('empty image'));
           resolve({blob,type});
         },
@@ -700,49 +749,115 @@
     return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(binary);
   }
 
-  /**
-   * 把 Markdown 里的图片 URL 换成本地相对路径。
-   * 产物：一个 zip-ready 的 { 'images/xx.jpg': ArrayBuffer } 映射，
-   * 由调用方决定如何落盘（本脚本用多文件下载 + 单文件 HTML 内联）。
-   */
-  async function localizeImages(markdown, meta, hooks) {
-    const re = /!\[(?:\\.|[^\]\\])*\]\((https?:[^\s)]+)(?:\s+"(?:\\.|[^"])*")?\)/g;
-    const urls = [...new Set([...markdown.matchAll(re)].map(m=>m[1]))];
-    const replacements = new Map();
-    const assets = [], failed = [];
-    if (cfg.imageMode === 'link') return { md: markdown, assets, failed, replacements,
-      total: urls.length, localized: 0 };
-    const folder = escFilename(cfg.saveSubfolder || '剪藏');
-    const slug = escFilename(meta.title || 'page').slice(0,40);
-    const queue = urls.map((url,i)=>({url,index:i+1}));
+  const markdownImage = () => /!\[(?:\\.|[^\]\\])*\]\(((?:https?:|data:image\/|blob:)[^\s)]+)(?:\s+"(?:\\.|[^"])*")?\)/gi;
+  const pictureNumber = index => String(index).padStart(2,'0');
+  const missingMarker = index => '（图片 #' + pictureNumber(index) + ' 未保存）';
+
+  function imageAlternatives(contentEl) {
+    const alternatives = new Map();
+    for (const img of contentEl.querySelectorAll('img[src]')) {
+      const src = imageSrc(img.getAttribute('src'));
+      const candidates = alternatives.get(src) || new Set();
+      try {
+        const u = new URL(src);
+        if (u.hostname === 'pbs.twimg.com' && u.pathname.startsWith('/media/')) {
+          u.searchParams.set('name','orig');
+          candidates.add(u.href);
+        } else if (/(?:^|\.)sinaimg\.cn$/.test(u.hostname) && /^\/(?:thumbnail|bmiddle|mw\d+|orj\d+)\//.test(u.pathname)) {
+          u.pathname = u.pathname.replace(/^\/[^/]+\//,'/large/');
+          candidates.add(u.href);
+        }
+        const responsive = JSON.parse(img.getAttribute('data-uclip-image-candidates') || '[]');
+        if (Array.isArray(responsive)) responsive.filter(url=>typeof url === 'string' && /^https?:/i.test(url))
+          .forEach(url=>candidates.add(url));
+      } catch (e) { log('image candidates', e.message); }
+      alternatives.set(src,candidates);
+    }
+    return alternatives;
+  }
+
+  async function getImage(url) {
+    if (/^(?:data:image\/|blob:)/i.test(url)) {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      if (!blob.size || !/^image\//i.test(blob.type)) throw new Error('invalid inline image');
+      return {blob,type:blob.type.split(';')[0]};
+    }
+    return fetchBlob(url,cfg.localizeTimeout);
+  }
+
+  async function localizeImages(markdown, meta, contentEl, hooks, previous) {
+    const cached = previous?.cached || new Map();
+    const originals = imageAlternatives(contentEl);
+    const matches = [...markdown.matchAll(markdownImage())].filter(match => originals.has(match[1]));
+    const indexed = new Map();
+    for (const [i,match] of matches.entries()) {
+      if (!indexed.has(match[1])) indexed.set(match[1],[]);
+      indexed.get(match[1]).push(i+1);
+    }
+    const assets = [], failed = [], replacements = new Map();
+    const total = matches.length;
+    if (cfg.imageMode === 'link') return {md:markdown,assets,failed,replacements,total,localized:0,cached};
+    const queue = [...indexed.keys()].filter(url => !cached.has(url));
+    const goal = queue.length;
     let done = 0;
     const work = async () => {
-      while (queue.length && !state.abort) {
-        const {url,index} = queue.shift();
-        try {
-          let image;
-          for (let attempt=0;attempt<2;attempt++) {
-            try { image = await fetchBlob(url,cfg.localizeTimeout); break; }
-            catch (e) { if (attempt === 1) throw e; await sleep(250); }
+      while (queue.length) {
+        const src = queue.shift();
+        const attempts = [...new Set([...(originals.get(src) || []),src]),src];
+        for (const [i,url] of attempts.entries()) {
+          try {
+            const image = await getImage(url);
+            if (image.blob.size > Number(cfg.maxImageKB)*1024) throw new Error('image exceeds size limit');
+            cached.set(src,image);
+            break;
+          } catch (e) {
+            log('img fail',url,e.message);
+            if (i === attempts.length-2) await sleep(250);
           }
-          const {blob,type} = image;
-          if (blob.size > Number(cfg.maxImageKB)*1024) throw new Error('image exceeds size limit');
-          const name = slug + '-img' + String(index).padStart(2,'0') + guessExt(type,url);
-          if (cfg.imageMode === 'base64') replacements.set(url,await blobToDataUrl(blob));
-          else {
-            const path = folder + '/' + name;
-            replacements.set(url,encodeURI(path).replace(/\(/g,'%28').replace(/\)/g,'%29'));
-            assets.push({name,path,blob,url});
-          }
-        } catch (e) { failed.push(url); log('img fail',url,e.message); }
-        done++;
-        if (hooks && hooks.onProgress) hooks.onProgress(done,urls.length);
+        }
+        if (hooks?.onProgress) hooks.onProgress(++done,goal);
       }
     };
     await Promise.all(Array.from({length:Math.max(1,Math.min(cfg.imageConcurrency,6))},work));
-    const md = markdown.replace(re,(full,url)=> replacements.has(url) ?
-      full.replace('(' + url,'(' + replacements.get(url)) : full);
-    return {md,assets,failed,replacements,total:urls.length,localized:replacements.size};
+    const folder = filenameFor(meta) + '.assets', byChecksum = new Map();
+    let localized = 0;
+    const order = [...indexed].sort(([urlA],[urlB]) =>
+      Number(previous?.replacements.has(urlB) || false) - Number(previous?.replacements.has(urlA) || false));
+    for (const [url,indices] of order) {
+      const image = cached.get(url);
+      if (!image) {
+        for (const index of indices) failed.push({index,url});
+        continue;
+      }
+      localized += indices.length;
+      const {blob,type} = image;
+      if (cfg.imageMode === 'base64') {
+        replacements.set(url,await blobToDataUrl(blob));
+        continue;
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const key = bytes.length + ':' + crc32(bytes);
+      const seen = byChecksum.get(key) || [];
+      let asset = seen.find(item => bytes.every((byte,i)=>item.bytes[i] === byte))?.asset;
+      if (!asset) {
+        const name = 'img' + pictureNumber(indices[0]) + guessExt(type,url);
+        asset = {name,path:folder+'/'+name,blob,url};
+        assets.push(asset);
+        seen.push({bytes,asset}); byChecksum.set(key,seen);
+      }
+      replacements.set(url,encodeURI(asset.path).replace(/\(/g,'%28').replace(/\)/g,'%29'));
+    }
+    assets.sort((a,b) => indexed.get(a.url)[0] - indexed.get(b.url)[0]);
+    failed.sort((a,b)=>a.index-b.index);
+    let index = 0;
+    const md = markdown.replace(markdownImage(),(full,url)=> {
+      if (!indexed.has(url)) return full;
+      index++;
+      const path = replacements.get(url);
+      return path ? full.replace('(' + url,'(' + path) : full + missingMarker(index);
+    });
+    return {md,assets,failed,replacements,total,localized,cached};
   }
 
   /* ================================================================== *
@@ -758,6 +873,7 @@
       y.push(`url: ${yamlStr(meta.url)}`);
       y.push(`source: ${yamlStr(meta.domain)}`);
       if (meta.author) y.push(`author: ${yamlStr(meta.author)}`);
+      if (meta.postId) y.push('postId: ' + yamlStr(meta.postId));
       if (meta.authorId) y.push(`authorId: ${yamlStr(meta.authorId)}`);
       if (meta.datePublished) y.push(`published: ${yamlStr(meta.datePublished)}`);
       if (meta.dateModified && meta.dateModified !== meta.datePublished) {
@@ -814,9 +930,20 @@
     const clone = contentEl.cloneNode(true);
     removeNoise(clone);
     absAllUrls(clone);
-    if (images && images.replacements) clone.querySelectorAll('img[src]').forEach(img => {
-      const key = (img.getAttribute('src') || '').replace(/ /g,'%20').replace(/\(/g,'%28').replace(/\)/g,'%29');
-      if (images.replacements.has(key)) img.setAttribute('src',images.replacements.get(key));
+    let imageIndex = 0;
+    clone.querySelectorAll('img[src]').forEach(img => {
+      img.removeAttribute('data-uclip-image-candidates');
+      const key = imageSrc(img.getAttribute('src'));
+      if (!/^(?:https?:|data:image\/|blob:)/i.test(key)) return;
+      imageIndex++;
+      const path = images?.replacements.get(key);
+      if (path) img.setAttribute('src',path);
+      else if (images?.failed.some(fail=>fail.url === key)) {
+        const label = document.createElement('small');
+        label.textContent = missingMarker(imageIndex);
+        img.after(label);
+        img.dataset.uclipMissing = pictureNumber(imageIndex);
+      }
     });
 
     const title = meta.title || document.title;
@@ -899,11 +1026,18 @@ ${clone.innerHTML}
     },
     {
       name: '微信公众号',
+      exclude: ['#js_pc_qr_code', '#js_profile_qrcode', '#js_sponsor_ad_area', '#js_bottom_ad_area',
+        '#js_share_appmsg', '#js_read_area3', '#js_read_area', '#js_like_area', '#js_toobar3',
+        '#js_toolbar', '#js_comment_area', '#js_recommend_area', '.rich_media_tool',
+        '.weui-wa-hotarea', '.wx_follow', '.js_wx_follow', '.wx_profile_card',
+        '.js_ad_link', '.weapp_display_element', 'mp-common-profile', 'mp-miniprogram'],
+
       hosts: ['mp.weixin.qq.com'],
       match: /mp\.weixin\.qq\.com/,
       content: ['#js_content', '.rich_media_content', '#img-content'],
       meta: () => ({
-        author: firstText(document, ['#js_name', '.rich_media_meta_nickname', '.wx_follow_nickname']),
+        author: firstText(document, ['#js_author_name', '.rich_media_meta_text.author', '#js_name', '.rich_media_meta_nickname', '.wx_follow_nickname']),
+        title: firstText(document, ['#activity-name', '.rich_media_title']),
         datePublished: firstText(document, ['#publish_time', '.rich_media_meta_text em']),
         siteName: firstText(document, ['#js_profile_qrcode_title', '.profile_nickname']) || '微信公众号'
       })
@@ -1071,18 +1205,33 @@ ${clone.innerHTML}
       }
     },
 
+    {
+      name: '微博',
+      hosts: ['weibo.com', 'weibo.cn'],
+      content: ['[node-type="feed_list_content_full"]', '[node-type="feed_list_content"]',
+        '[data-testid="weibo-text"]', '.WB_text', '.weibo-text', '.detail_wbtext_4CRf9',
+        '[class*="detail_wbtext_"]'],
+      exclude: ['.WB_feed_handle', '.WB_func', '[class*="toolbar_"]', '[class*="woo-avatar-"]',
+        '[action-type="fl_unfold"]', '[data-testid="show-more"]'],
+      meta: scope => ({
+        author: firstText(scope, ['[data-testid="weibo-author"]', '.WB_info [nick-name]',
+          '.WB_info', '[class*="head_name_"]', '.authorinfo .name', '.author']),
+        datePublished: firstText(scope, ['time', '.WB_from a[date]', '.time', '.date'])
+      })
+    },
+
     /* ---------- 海外 ---------- */
     {
       name: 'Twitter/X',
       hosts: ['twitter.com', 'x.com'],
-      match: /(?:^|\.)twitter\.com|(?:^|\.)x\.com/,
-      content: ['article[data-testid="tweet"]', '.tweet-text', '[data-testid="tweetText"]'],
-      meta: () => ({
-        author: firstText(document, ['[data-testid="User-Name"]', '.fullname']),
-        datePublished: firstText(document, ['time[datetime]', 'time']),
-        title: firstText(document, ['[data-testid="tweetText"]', '.tweet-text'])
-      }),
-      scroll: { container: null, moreSelector: '[data-testid="load-more"]' }
+      content: ['[data-testid="tweetText"]', '.tweet-text'],
+      exclude: ['[role="group"]', '[data-testid="socialContext"]', '[data-testid="Tweet-User-Avatar"]',
+        '[data-testid="UserAvatar-Container"]', '[data-testid="tweet-show-more-link"]', '[data-testid="showMore"]'],
+      meta: scope => ({
+        author: firstText(scope, ['[data-testid="User-Name"] a span', '[data-testid="User-Name"]', '.fullname']),
+        datePublished: firstText(scope, ['time[datetime]', 'time']),
+        title: firstText(scope, ['[data-testid="twitter-article-title"]', 'h1'])
+      })
     },
     {
       name: 'Reddit',
@@ -1208,47 +1357,234 @@ ${clone.innerHTML}
     return hits[0] || null;
   }
 
-  function pageScene() {
-    const host = location.hostname;
-    const path = location.pathname;
-    let selector;
-    let postId;
-    if (host === 'mp.weixin.qq.com' && /^\/s(?:\/[^/]+)?\/?$/.test(path)) {
-      selector = '#js_content, .rich_media_content';
-    } else if (/^(?:www\.)?xueqiu\.com$/.test(host)) {
-      const detail = path.match(/^\/\d+\/(\d+)\/?$/);
-      if (!detail) return { collection: /^\/(?:u\/|column\/|c\/)?\d+\/?$/.test(path) };
-      postId = detail[1];
-      selector = '.article__bd__detail, .status-content, .status-body, .detail-body';
-    } else if (/^(?:www\.)?zhihu\.com$/.test(host)) {
-      const answer = path.match(/^\/question\/\d+\/answer\/(\d+)\/?$/);
-      if (!answer) return {};
-      const items = [...document.querySelectorAll('.AnswerItem')];
-      const answerId = item => {
-        const canonical = item.querySelector('meta[itemprop="url"]')?.content;
-        const canonicalId = canonical?.match(/\/answer\/(\d+)(?:[/?#]|$)/)?.[1];
-        if (canonicalId) return canonicalId;
-        try { return JSON.parse(item.dataset.zop || '{}').itemId?.toString(); }
-        catch { return undefined; }
-      };
-      const owner = items.find(item => answerId(item) === answer[1]);
-      const root = owner || (items.length === 1 && !answerId(items[0]) ? items[0] : null);
-      const node = root && findVisibleBody(root, '.RichContent-inner, .RichText');
-      return { detail: true, node, root, canClip: Boolean(node) };
-    } else return {};
-    const node = findVisibleBody(document, selector);
-    const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
-    const embeddedPosts = postId && pageWindow.SNOWMAN_STATUS;
-    const hasPost = Array.isArray(embeddedPosts) &&
-      embeddedPosts.some(item => item && String(item.id) === postId && (item.article || item.text));
-    return { detail: true, node, postId, hasPost, canClip: Boolean(node || hasPost) };
+  const X_QUOTE = '[data-testid="quoteTweet"], [data-testid="quotedTweet"], div[role="link"]:has([data-testid="tweetText"])';
+  const WB_QUOTE = '[node-type="feed_list_forwardContent"], .WB_feed_expand, [data-testid="weibo-forward"], [class*="retweet_"]';
+  const X_ARTICLE = '[data-testid="twitterArticleReadView"], [data-testid="twitterArticleRichTextView"], .longform-article';
+  const WB_ARTICLE = '#article_content, .article-content, .WB_artical .main_editor, .WB_editor_iframe, .article-body';
+  const ZH_ANSWER = '.AnswerItem';
+  const X_POST = 'article[data-testid="tweet"]';
+  const WB_POST = '[data-testid="weibo-post"], [action-type="feed_list_item"], [mid], article, [class*="Feed_wrap_"]';
+
+  function visibleRoots(root, selector) {
+    const nodes = [...root.querySelectorAll(selector)].filter(el => !isNoiseElement(el) &&
+      !el.closest('[hidden], [aria-hidden="true"], [style*="display: none"], [style*="display:none"]') &&
+      (el.textContent.trim() || el.querySelector('img,mpvoice,audio,qqmusic')));
+    return nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)));
   }
 
   function findVisibleBody(root, selector) {
-    const nodes = [...root.querySelectorAll(selector)].filter(el => !isNoiseElement(el) &&
-      !el.closest('[hidden], [aria-hidden="true"]') && (el.textContent.trim() || el.querySelector('img')));
-    const roots = nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)));
-    return roots.length === 1 ? roots[0] : null;
+    const nodes = visibleRoots(root, selector);
+    return nodes.length === 1 ? nodes[0] : null;
+  }
+
+  function detailScene(entry, rest = {}) {
+    return { strict: true, detail: true, ...entry, ...rest,
+      canClip: Boolean(entry?.node || rest.hasPost) };
+  }
+
+  function captureWarnings(root, site) {
+    const selectors = {
+      x: '[data-testid="tweet-show-more-link"], [data-testid="showMore"], [data-testid="article-paywall"]',
+      weibo: '[action-type="fl_unfold"], [node-type="feed_list_content"] [action-type="fl_unfold"], [class*="expand_"], [data-testid="show-more"]',
+      zhihu: '.ContentItem-expandButton, .RichContent-cover, .PaidContent',
+      xueqiu: '.status-expand a, .status-expand button, [data-testid="show-more"]',
+      wechat: '[data-testid="article-paywall"], .js_pay_read_area, #js_pay_read_area'
+    };
+    const found = selectors[site] && root?.querySelector(selectors[site]);
+    if (found && !found.closest('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]')) {
+      return ['正文仍有折叠或访问限制，只保存当前页面可读的部分。请先在原文展开或登录后重剪。'];
+    }
+    return [];
+  }
+
+  function socialBody(root, node, quoteSelector, mediaSelector, quoteLabel, textSelector) {
+    const holder = document.createElement('div');
+    const quoteRoots = visibleRoots(root, quoteSelector);
+    const body = node.cloneNode(true);
+    body.querySelectorAll(quoteSelector).forEach(el => el.remove());
+    holder.appendChild(body);
+    const insertMedia = (target, scope, skip) => {
+      const media = visibleRoots(scope, mediaSelector)
+        .filter(el => !skip.some(other => other === el || other.contains(el)));
+      media.forEach(el => target.appendChild(el.cloneNode(true)));
+    };
+    insertMedia(holder, root, [node, ...quoteRoots]);
+    quoteRoots.forEach(source => {
+      const quote = document.createElement('blockquote');
+      const label = document.createElement('p'); label.textContent = quoteLabel; quote.appendChild(label);
+      const texts = visibleRoots(source, textSelector);
+      const author = firstText(source, ['[data-testid="User-Name"]', '[nick-name]', '.WB_info', '[class*="head_name_"]']);
+      const url = [...source.querySelectorAll('a[href]')].find(a =>
+        /\/(?:status|detail)\/[A-Za-z0-9]+(?:[/?#]|$)/.test(a.getAttribute('href')))?.href;
+      if (author || url) {
+        const attribution = document.createElement('p');
+        if (url) {
+          const link = document.createElement('a'); link.href = url; link.textContent = author || '原帖';
+          attribution.appendChild(link);
+        } else attribution.textContent = author;
+        quote.appendChild(attribution);
+      }
+      const nodes = texts.length ? texts : [source];
+      nodes.forEach(el => quote.appendChild(el.cloneNode(true)));
+      insertMedia(quote, source, nodes);
+      holder.appendChild(quote);
+    });
+    return holder;
+  }
+
+  function detailResult(entry, adapter, via) {
+    const {node, root, site} = entry;
+    const scope = root || node;
+    const warnings = captureWarnings(site === 'x' && entry.kind === 'article' ? node : scope,site);
+    let body = node;
+    if (site === 'x' && entry.kind === 'status') {
+      body = socialBody(scope, node, X_QUOTE, '[data-testid="tweetPhoto"], figure',
+        '引用原帖', '[data-testid="tweetText"], .tweet-text');
+    } else if (site === 'weibo' && entry.kind === 'status') {
+      body = socialBody(scope, node, WB_QUOTE, '.WB_media_wrap, [node-type="feed_list_media_prev"], [data-testid="weibo-media"], [class*="picture_"], figure',
+        '转发原文', adapter.content.join(', '));
+    }
+    if (site === 'weibo' && node.matches('[node-type="feed_list_content_full"]')) warnings.length = 0;
+    const meta = {};
+    if (entry.title) meta.title = entry.title;
+    if (entry.author) meta.author = entry.author;
+    if (entry.authorId) meta.authorId = entry.authorId;
+    if (entry.kind) meta.type = entry.kind;
+    if (entry.id) meta.postId = entry.id;
+    if (entry.url) meta.url = entry.url;
+    return { el: cleanContent(body, adapter), via, confidence: 0.95, warnings, meta, entry };
+  }
+
+  function xEntry(root) {
+    const own = el => !el.closest(X_QUOTE) && el.closest(X_POST) === root;
+    const statusLinks = [...root.querySelectorAll('a[href*="/status/"]')].filter(own);
+    const statusLink = statusLinks.find(a => a.querySelector('time')) ||
+      statusLinks.find(a => a.matches('[data-testid="tweet-permalink"]'));
+    const path = statusLink && pathOf(statusLink.href);
+    const match = path && path.match(/^\/([^/]+)\/status\/(\d+)(?:\/|$)/);
+    const id = match?.[2] || root.getAttribute('data-tweet-id') || root.dataset.statusId;
+    const nameBox = root.querySelector('[data-testid="User-Name"]');
+    const handle = [...(nameBox?.querySelectorAll('a[href]') || [])]
+      .map(a => pathOf(a.href).match(/^\/([A-Za-z0-9_]+)\/?$/)?.[1]).find(Boolean);
+    const article = [...root.querySelectorAll(X_ARTICLE)].find(own);
+    const node = article || [...root.querySelectorAll('[data-testid="tweetText"], .tweet-text')].find(own) ||
+      [...root.querySelectorAll('[data-testid="tweetPhoto"]')].find(own);
+    if (!node) return null;
+    const articleTitle = article && firstText(root, ['[data-testid="twitter-article-title"]', 'h1']);
+    return { id, node, root, site: 'x', kind: article ? 'article' : 'status',
+      authorId: match?.[1] || handle, author: firstText(root, ['[data-testid="User-Name"] a span', '[data-testid="User-Name"]']),
+      title: articleTitle || (node.textContent.trim() || 'X 图片帖').slice(0,90),
+      url: statusLink?.href };
+  }
+
+  function xScene(path) {
+    const article = path.match(/^\/(?:i|[^/]+)\/article\/(\d+)\/?$/);
+    if (article) {
+      const node = findVisibleBody(document,X_ARTICLE);
+      const root = node?.closest('article') || node?.parentElement;
+      return detailScene(node && {root,node,site:'x',kind:'article',id:article[1],
+        title:firstText(root || node,['[data-testid="twitter-article-title"]','h1'])});
+    }
+    const match = path.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)(?:\/(?:photo|video)\/\d+)?\/?$/);
+    if (!match) return { strict:true };
+    const entries = visibleRoots(document,X_POST).map(xEntry).filter(Boolean);
+    const matches = entries.filter(entry => entry.id === match[1]);
+    const entry = matches.length === 1 ? matches[0] : (!matches.length && entries.length === 1 && !entries[0].id ? entries[0] : null);
+    const eligible = entry?.authorId ? entries.filter(item => item.id && item.authorId?.toLowerCase() === entry.authorId.toLowerCase()) : [];
+    const unique = [...new Map(eligible.map(item => [item.id,item])).values()];
+    return detailScene(entry && {...entry,id:match[1]}, { thread: unique.length > 1 && unique.some(item=>item.id === match[1]) ? unique : [] });
+  }
+
+  function weiboScene(path) {
+    if (/\/(?:ttarticle|article)(?:\/|$)/.test(path)) {
+      const node = findVisibleBody(document,WB_ARTICLE);
+      const root = node?.closest('.WB_artical, article') || node?.parentElement;
+      return detailScene(node && {root,node,site:'weibo',kind:'article',
+        id:new URLSearchParams(location.search).get('id') || path.match(/\/id\/([^/]+)/)?.[1],
+        title:firstText(root || node,['h1','.title','[class*="title_"]'])});
+    }
+    const match = path.match(/^\/(?:(?:detail|status|[0-9]+)\/)([A-Za-z0-9]+)\/?$/);
+    if (!match && !/^\/detail\/?$/.test(path)) return {strict:true};
+    const id = match?.[1] || new URLSearchParams(location.search).get('id');
+    if (!id) return {strict:true};
+    const selector = findAdapter(location.href).content.join(', ');
+    const bodies = visibleRoots(document,selector).filter(el => !el.closest(WB_QUOTE));
+    const roots = [...new Set(bodies.map(el => el.closest(WB_POST) || el.parentElement))];
+    const entries = roots.map(root => {
+      const own = bodies.filter(el => root.contains(el));
+      const node = own.find(el => el.matches('[node-type="feed_list_content_full"]')) || own[0];
+      const marked = root.getAttribute('mid') || root.dataset.mid || root.dataset.statusId;
+      const links = [...root.querySelectorAll('a[href]')].filter(a => !a.closest(WB_QUOTE))
+        .map(a => pathOf(a.href).match(/\/(?:detail|status|\d+)\/([A-Za-z0-9]+)\/?$/)?.[1]).filter(Boolean);
+      return {root,node,id:marked,urlIds:links,site:'weibo',kind:'status',title:node.textContent.trim().slice(0,90)};
+    });
+    const matches = entries.filter(entry => entry.id === id || entry.urlIds.includes(id));
+    const entry = matches.length === 1 ? matches[0] : (!matches.length && entries.length === 1 && !entries[0].id && !entries[0].urlIds.length ? entries[0] : null);
+    return detailScene(entry && {...entry,id});
+  }
+
+  function answerId(item) {
+    const canonical = item.querySelector('meta[itemprop="url"]')?.content;
+    const id = canonical?.match(/\/answer\/(\d+)(?:[/?#]|$)/)?.[1] || item.dataset.answerId;
+    if (id) return id;
+    try { return JSON.parse(item.dataset.zop || '{}').itemId?.toString(); }
+    catch { return undefined; }
+  }
+
+  function zhihuScene(path, host) {
+    const post = path.match(/^\/p\/(\d+)\/?$/);
+    if (host === 'zhuanlan.zhihu.com' && post) {
+      const node = findVisibleBody(document,'.Post-RichTextContainer, .Post-Main .RichText, article.Post .RichText');
+      const root = node?.closest('.Post-Main, article.Post') || node?.parentElement;
+      return detailScene(node && {root,node,site:'zhihu',kind:'article',id:post[1],
+        title:firstText(root || node,['.Post-Title','h1'])});
+    }
+    const question = path.match(/^\/question\/(\d+)(?:\/answer\/(\d+))?\/?$/);
+    if (!question) return {strict:true};
+    const entries = visibleRoots(document,ZH_ANSWER).map(root => {
+      const node = findVisibleBody(root,'.RichContent-inner, .RichText');
+      const id = answerId(root);
+      return { root,node,id,site:'zhihu',kind:'answer',
+        url:id && location.origin + '/question/' + question[1] + '/answer/' + id,
+        title:firstText(document,['h1.QuestionHeader-title','h1']), author:firstText(root,['.AuthorInfo-name','.author']) };
+    }).filter(entry => entry.node);
+    if (!question[2]) return entries.length === 1 ? detailScene(entries[0]) : {strict:true,candidates:entries};
+    const matches = entries.filter(entry => entry.id === question[2]);
+    const entry = matches.length === 1 ? matches[0] : (!matches.length && entries.length === 1 && !entries[0].id ? entries[0] : null);
+    const unknown = entries.filter(entry => !entry.id);
+    return detailScene(entry && {...entry,id:question[2]}, {
+      candidates:matches.length > 1 ? matches : matches.length ? [] : unknown
+    });
+  }
+
+  function pageScene() {
+    const host = location.hostname;
+    const path = location.pathname;
+    if (host === 'mp.weixin.qq.com') {
+      if (!/^\/s(?:\/[^/]+)?\/?$/.test(path)) return {strict:true};
+      const node = findVisibleBody(document, '#js_content, .rich_media_content');
+      return detailScene(node && {node,root:document,site:'wechat',kind:'article',
+        title:firstText(document,['#activity-name','.rich_media_title'])});
+    }
+    if (/^(?:www\.)?xueqiu\.com$/.test(host)) {
+      const detail = path.match(/^\/\d+\/(\d+)\/?$/);
+      if (!detail) return { strict:true, collection: /^\/(?:u\/|column\/|c\/)?\d+\/?$/.test(path) };
+      const postId = detail[1];
+      const bodies = visibleRoots(document, '.article__bd__detail, .status-content, .status-body, .detail-body');
+      const ownerOf = el => el.closest('[data-status-id], [data-post-id], [data-id]');
+      const idOf = el => ownerOf(el)?.dataset.statusId || ownerOf(el)?.dataset.postId || ownerOf(el)?.dataset.id;
+      const matches = bodies.filter(el => idOf(el) === postId);
+      const node = matches.length === 1 ? matches[0] : (!matches.length && bodies.length === 1 && !idOf(bodies[0]) ? bodies[0] : null);
+      const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+      const embeddedPosts = pageWindow.SNOWMAN_STATUS;
+      const hasPost = Array.isArray(embeddedPosts) &&
+        embeddedPosts.some(item => item && String(item.id) === postId && (item.article || item.text));
+      return detailScene(node && {node,root:ownerOf(node) || document,site:'xueqiu',kind:'status',id:postId}, {postId,hasPost});
+    }
+    if (/(?:^|\.)zhihu\.com$/.test(host)) return zhihuScene(path,host);
+    if (/(?:^|\.)(?:x|twitter)\.com$/.test(host)) return xScene(path);
+    if (/(?:^|\.)weibo\.(?:com|cn)$/.test(host)) return weiboScene(path);
+    return {};
   }
 
   function hasUnloadedImages(node) {
@@ -1320,14 +1656,23 @@ ${clone.innerHTML}
       const found = await extractContent(adapter, mode, contentScene);
       if (location.href !== startUrl) return ui.warn('页面已切换，请在当前页面重新剪藏。');
       if (!found && mode === 'collection') return ui.warn('未找到可收集的帖子，可选中正文后剪藏，或在设置中开启接口翻页。');
-      if (!found) return ui.chooseScope(contentScene.collection);
+      if (!found) return ui.chooseScope(contentScene);
       warnings.push(...(found.warnings || []));
       let meta, contentEl, body, tickers = [];
-      if (found.items && found.items.length) {
-        const items = found.items.map(o=>normalizeItem(o)).filter(x => x.contentMd.length > (contentScene.postId ? 0 : 10));
+      const threadItems = found.entries?.map(entry => {
+        const take = detailResult(entry,adapter,'detail');
+        const itemMeta = extractMeta(adapter,take.meta,entry.root);
+        warnings.push(...take.warnings.filter(w => !warnings.includes(w)));
+        return { id:entry.id,title:itemMeta.title,url:itemMeta.url,html:take.el.innerHTML,
+          author:itemMeta.author,authorId:itemMeta.authorId,
+          createdAt:parseDate(itemMeta.datePublished),type:itemMeta.type };
+      });
+      const sourceItems = found.items || threadItems;
+      if (sourceItems?.length) {
+        const items = sourceItems.map(o=>normalizeItem(o)).filter(x => x.contentMd.length > (contentScene.postId || threadItems ? 0 : 10));
         if (!items.length) throw new Error('自定义数据源返回的条目内容为空');
         const metas = items.map(it=>({
-          title:it.title,url:it.url,domain:hostOf(it.url),author:it.author,authorId:it.authorId,
+          title:it.title,postId:it.id,url:it.url,domain:hostOf(it.url),author:it.author,authorId:it.authorId,
           datePublished:it.created,siteName:adapter.name,tags:[...it.topics,...it.tickers].slice(0,12),
           likes:it.likes,replies:it.replies,retweets:it.retweets,retweetedStatus:it.retweetedStatus,
           type:it.type,clipVia:adapter.name,extractVia:found.via,
@@ -1335,8 +1680,8 @@ ${clone.innerHTML}
         }));
         meta = Object.assign({},metas[0]);
         if (items.length > 1) {
-          meta.title = items.length + ' 条剪藏 · ' + (meta.author || meta.title);
-          meta.url = location.href; meta.datePublished = ''; meta.type = 'collection';
+          meta.title = items.length + (threadItems ? ' 条串文 · ' : ' 条剪藏 · ') + (meta.author || meta.title);
+          meta.url = location.href; meta.datePublished = ''; meta.type = threadItems ? 'thread' : 'collection'; delete meta.postId;
           meta.itemCount = items.length;
           meta.tags = [...new Set(metas.flatMap(m=>m.tags))].slice(0,12);
           if (!metas.every(m=>m.author === meta.author)) { meta.author=''; meta.authorId=''; }
@@ -1372,49 +1717,83 @@ ${clone.innerHTML}
       } else {
         contentEl = cleanContent(found.el,adapter);
         body = found.rawMarkdown ? tidy(found.rawMarkdown) : html2md(contentEl);
-        if (!body || (!contentScene.detail && body.length < 20)) throw new Error('正文内容过短，请选中文字后重试');
-        meta = extractMeta(adapter, found.meta, contentScene.root || document);
+        if (!body || (mode === 'auto' && !contentScene.detail && body.length < 20)) throw new Error('正文内容过短，请选中文字后重试');
+        meta = extractMeta(adapter, found.meta, found.entry?.root || contentScene.root || document);
         meta.clipVia = adapter ? adapter.name : '通用启发式';
         meta.extractVia = found.via;
         meta.wordCount = body.replace(/\s+/g,'').length;
         tickers = extractTickers(body);
         meta.tags = [...new Set([...extractTags(meta,body,contentEl),...tickers])].slice(0,12);
       }
-      const images = await localizeImages(body,meta,{onProgress:(d,t)=>ui.status('图片处理 ' + d + '/' + t + '…')});
-      if (images.failed.length) warnings.push(images.failed.length + ' 张图片未能保存，保留了远程链接。');
-      if (cfg.imageMode === 'link' && images.total) warnings.push('保留了 ' + images.total + ' 张远程图片链接，离线可能无法显示。');
-      if (location.href !== startUrl) return ui.warn('页面已切换，请重新剪藏。');
-      const prev = history[location.href];
+      meta.capturedAt = nowSec();
+      const prev = history[startUrl];
       if (cfg.dedupe && prev) warnings.push('此页面于 ' + fmtDate(prev.at,true) + ' 已提取过，请注意重复。');
-      meta.captureStatus = warnings.length || found.confidence < 0.75 ? 'needs-review' : 'captured';
-      meta.captureWarnings = warnings;
-      let md = buildMarkdown(meta,images.md,'',tickers);
-      if (warnings.length) md += '\n> 剪藏提示：' + warnings.join('；') + '\n';
-      if (warnings.length) {
-        const note=document.createElement('p');note.textContent='剪藏提示：'+warnings.join('；');
-        contentEl.appendChild(note);
-      }
-      const previewHtml=buildHtml(meta,contentEl,images);
-      const html=(cfg.outputFormat==='html' || cfg.outputFormat==='both')?previewHtml:null;
-      history[location.href] = {at:nowSec(),title:meta.title,n:((prev && prev.n)||0)+1};
+      const result = await prepareCapture({body,contentEl,meta,tickers,adapter,found,warnings});
+      if (location.href !== startUrl) return ui.warn('页面已切换，请重新剪藏。');
+      history[startUrl] = {at:nowSec(),title:meta.title,n:((prev && prev.n)||0)+1};
       saveHistory();
-      const result = {md,html,previewHtml,imageMode:cfg.imageMode,assets:images.assets,meta,adapter,via:found.via,
-        warnings,imageSummary:{total:images.total,localized:images.localized,failed:images.failed.length}};
       state.lastClip = result;
-      await ui.showResult(result);
+      await ui.showResult(result,contentScene);
     } catch (e) { ui.warn('失败：' + e.message); log(e); }
     finally { state.busy = false; state.abort = false; ui.setBusy(false); }
+  }
+
+  const captureDetails = new WeakMap();
+
+  async function prepareCapture(capture, previous) {
+    const {body,contentEl,tickers,adapter,found} = capture;
+    const meta = {...capture.meta}, warnings = [...capture.warnings];
+    const images = await localizeImages(body,meta,contentEl,
+      {onProgress:(d,t)=>ui.status('图片处理 ' + d + '/' + t + '…')},previous);
+    if (images.failed.length) {
+      const list = images.failed.map(f=> '#' + pictureNumber(f.index)).join('、');
+      warnings.push(images.failed.length + ' 张图片未能保存（' + list + '），保留了原始链接。');
+    }
+    if (cfg.imageMode === 'link' && images.total) warnings.push('保留了 ' + images.total + ' 张远程图片链接，离线可能无法显示。');
+    meta.captureStatus = warnings.length || found.confidence < 0.75 ? 'needs-review' : 'captured';
+    meta.captureWarnings = warnings;
+    let md = buildMarkdown(meta,images.md,'',tickers);
+    const htmlContent = contentEl.cloneNode(true);
+    if (warnings.length) {
+      const note = '剪藏提示：' + warnings.join('；');
+      md += '\n> ' + note + '\n';
+      const label = document.createElement('p');
+      label.textContent = note; htmlContent.appendChild(label);
+    }
+    const previewHtml = buildHtml(meta,htmlContent,images);
+    const html = cfg.outputFormat === 'html' || cfg.outputFormat === 'both' ? previewHtml : null;
+    const plain = (contentEl.innerText || contentEl.textContent || '').replace(/\s+/g,' ').trim();
+    const edges = plain.length > 150 ? [plain.slice(0,75),plain.slice(-75)] : [plain].filter(Boolean);
+    const result = {md,html,previewHtml,imageMode:cfg.imageMode,assets:images.assets,meta,adapter,via:found.via,
+      warnings,edges,imageFailures:images.failed,
+      imageSummary:{total:images.total,localized:images.localized,failed:images.failed.length}};
+    captureDetails.set(result,{capture,images});
+    return result;
+  }
+
+  function applyImageRetry(edited, previous, result) {
+    const changes = captureDetails.get(result).images.replacements;
+    const pattern = new RegExp(markdownImage().source + '(（图片 #\\d+ 未保存）)?','gi');
+    let text = edited.replace(pattern,(full,url,marker) => {
+      const replacement = marker && changes.get(url);
+      return replacement ? full.slice(0,-marker.length).replace('(' + url,'(' + replacement) : full;
+    });
+    for (const prefix of ['captureStatus: ','captureWarnings: ','> 剪藏提示：']) {
+      const oldLine = previous.md.split('\n').find(line=>line.startsWith(prefix));
+      const newLine = result.md.split('\n').find(line=>line.startsWith(prefix));
+      if (oldLine) text = text.replace(oldLine,newLine || '');
+    }
+    return text;
   }
 
   /* ================================================================== *
    *  下载
    * ================================================================== */
 
-  function filenameFor(meta, ext) {
-    const tpl = `${fmtDate(parseDate(meta.datePublished) || nowSec())}-${meta.title || 'untitled'}`;
-    return escFilename(tpl) + '.' + ext;
+  function filenameFor(meta) {
+    const date = parseDate(meta.datePublished) || meta.capturedAt || nowSec();
+    return escFilename(String(fmtDate(date)) + '-' + (meta.title || 'untitled'));
   }
-
 
   function crc32(bytes) {
     let crc = 0xffffffff;
@@ -1455,7 +1834,7 @@ ${clone.innerHTML}
   }
 
   async function saveFiles({md,html,assets,meta}) {
-    const base = filenameFor(meta,'').replace(/\.$/,'');
+    const base = filenameFor(meta);
     const files = [];
     if (md && (cfg.outputFormat === 'md' || cfg.outputFormat === 'both')) files.push({name:base+'.md',data:md});
     if (html && (cfg.outputFormat === 'html' || cfg.outputFormat === 'both')) files.push({name:base+'.html',data:html});
@@ -1528,6 +1907,11 @@ ${clone.innerHTML}
 #uclip-panel #notice-detail{border:0;background:none;color:#815016;padding:0;font-size:11px;text-decoration:underline;text-underline-offset:3px}
 #uclip-panel #notice-list{padding-left:17px;margin:8px 0 0;font-size:11px;line-height:1.7}
 #uclip-panel #replace-gate p,#uclip-panel #scope-choice p{font-size:11px;margin:3px 0 9px}
+#uclip-panel #scope-options{display:grid;gap:6px;max-height:148px;overflow:auto;margin:6px 0}
+#uclip-panel #scope-options label{display:flex;align-items:flex-start;gap:6px;font-size:12px}
+#uclip-panel #scope-options .uclip-act{text-align:left}
+#uclip-panel #scope-extra{padding:0 20px 8px;justify-content:flex-start}
+#uclip-panel #preview-edges{white-space:pre-line;padding:0 20px;font-size:11px;color:#55647a;margin:0 0 8px}
 #uclip-panel .gate-actions{display:flex;gap:8px}
 #uclip-panel .gate-actions button{padding:4px 9px;border:1px solid #d4bc93;border-radius:5px;font-size:11px;background:#fff;color:#744914}
 #uclip-panel .preview-deck{margin:0 20px;min-height:150px;flex:1 0 210px;display:flex;flex-direction:column;border:1px solid #e1e5eb;border-radius:8px;overflow:hidden}
@@ -1607,7 +1991,10 @@ ${clone.innerHTML}
 <div class="review-tools"><span id="scope-help">范围不对？在原网页选中文字后重剪。</span><span id="clip-slot"></span></div>
 </div>
 <div class="review-notice" id="review-notice" hidden><div class="notice-head"><strong id="notice-title"></strong><button id="notice-detail" type="button" aria-expanded="false">详情</button></div><ul id="notice-list" hidden></ul></div>
-<div id="scope-choice" class="review-notice" hidden><p>可选中至少 20 字正文后重新剪藏，或选择以下范围。</p><button type="button" id="scope-action" class="uclip-act"></button></div>
+<div id="scope-choice" class="review-notice" hidden><p id="scope-instruction"></p><div id="scope-options"></div><div class="gate-actions"><button type="button" id="scope-action" class="uclip-act"></button><button type="button" id="scope-whole" class="uclip-act">剪藏整页</button></div></div>
+<div id="scope-extra" class="review-tools" hidden><button type="button" id="scope-thread" class="uclip-act" hidden>选择串文帖子</button><button type="button" id="scope-page" class="uclip-act">剪藏整页</button></div>
+<p id="preview-edges" hidden></p>
+<div id="missing-actions" class="review-notice" hidden><button type="button" id="retry-images" class="uclip-act">重试缺失图片</button></div>
 <div id="replace-gate" class="review-notice" hidden><strong>正文有修改。</strong><p>重新提取会替换这些修改。</p><div class="gate-actions"><button type="button" id="replace-cancel">保留修改</button><button type="button" id="replace-confirm">替换并重剪</button></div></div>
 <div class="preview-deck">
 <div class="view-tabs" role="tablist" aria-label="核对方式"><button type="button" id="read-tab" role="tab" aria-selected="true" aria-controls="read-view">正文预览</button><button type="button" id="edit-tab" role="tab" aria-selected="false" aria-controls="edit-view">编辑内容</button><span id="edit-badge" hidden>已编辑</span></div>
@@ -1619,7 +2006,7 @@ ${clone.innerHTML}
 <div id="settings-slot"></div>`;
     const $ = id => panel.querySelector('#'+id);
     function configKey() {
-      const keys=['imageMode','maxImageKB','saveSubfolder','autoScroll','apiPaging',
+      const keys=['imageMode','maxImageKB','autoScroll','apiPaging',
         'apiMaxPages','apiMaxItems','apiDelay','frontmatter','addSourceBlock','includeTags','collectInteractions','dedupe'];
       return JSON.stringify(keys.map(key=>cfg[key]));
     }
@@ -1658,7 +2045,7 @@ ${clone.innerHTML}
         if(selection && selection.toString().trim().length>=20 && !panel.contains(selection.anchorNode))e.preventDefault();
       });
       const exportButton=document.createElement('button');exportButton.id='uclip-openmd';exportButton.type='button';
-      exportButton.className='uclip-act pri';exportButton.textContent='导出剪藏';$('export-slot').appendChild(exportButton);
+      exportButton.className='uclip-act pri';exportButton.textContent='保存正文';$('export-slot').appendChild(exportButton);
       exportButton.onclick=async()=>{
         if(!current){warn('请先剪藏');return;}
         if(busy){warn('正在处理中，请稍候');return;}
@@ -1694,6 +2081,23 @@ ${clone.innerHTML}
         const open=$('notice-list').hidden;$('notice-list').hidden=!open;
         $('notice-detail').setAttribute('aria-expanded',String(open));$('notice-detail').textContent=open?'收起':'详情';
       };
+      $('retry-images').onclick=async()=>{
+        if (!current || busy || stale()) return;
+        const previous=current, details=captureDetails.get(previous);
+        if (!details || !previous.imageFailures.length) return;
+        const edited=modified() ? elPreview.value : null;
+        state.busy=true; setBusy(true);
+        try {
+          const result=await prepareCapture(details.capture,details.images);
+          state.lastClip=result;
+          await showResult(result);
+          if (edited !== null) { elPreview.value=applyImageRetry(edited,previous,result); updateControls(); }
+        } catch(e) { warn('重试图片失败：'+e.message); }
+        finally { state.busy=false; setBusy(false); }
+      };
+      $('scope-page').onclick=()=>requestClip(null,'page');
+      $('scope-whole').onclick=()=>requestClip(null,'page');
+      $('scope-thread').onclick=()=>chooseScope(pageScene(),true);
       $('replace-cancel').onclick=()=>{$('replace-gate').hidden=true;$('uclip-clip').focus();};
       $('replace-confirm').onclick=()=>{$('replace-gate').hidden=true;return clip(replacementMode);};
       document.addEventListener('keydown',e=>{
@@ -1705,7 +2109,7 @@ ${clone.innerHTML}
       draggable(header,panel);
       switchView('read');updateControls();updateFloatingButton();
       window.addEventListener('resize',applyFloatingPosition);
-      if (/^(?:mp\.weixin\.qq\.com|(?:www\.)?(?:zhihu|xueqiu)\.com)$/.test(location.hostname)) {
+      if (pageScene().strict) {
         let scheduled = false;
         function refreshEntry() {
           if (scheduled) return;
@@ -1719,7 +2123,8 @@ ${clone.innerHTML}
           if (records.some(({target}) => !panel.contains(target) && !elBtn.contains(target))) refreshEntry();
         });
         observer.observe(document.body, { childList:true, subtree:true, characterData:true, attributes:true,
-          attributeFilter:['class','id','data-zop','hidden','aria-hidden','content'] });
+          attributeFilter:['class','id','data-zop','data-answer-id','mid','data-status-id','data-tweet-id',
+            'data-testid','href','hidden','aria-hidden','content'] });
         window.addEventListener('popstate', refreshEntry);
         window.navigation?.addEventListener('currententrychange', refreshEntry);
         if (!window.navigation) {
@@ -1807,6 +2212,11 @@ ${clone.innerHTML}
       if(!panel)return;
       $('uclip-clip').disabled=busy;$('uclip-openmd').disabled=busy || !current || stale();
       $('uclip-cp').disabled=busy || !current;$('edit-tab').disabled=!current;
+      $('retry-images').disabled=busy || stale();
+      $('scope-page').disabled=busy;$('scope-thread').disabled=busy;$('scope-whole').disabled=busy;
+      const missing=Boolean(current?.imageSummary.failed);
+      $('missing-actions').hidden=!missing;
+      $('uclip-openmd').textContent=missing?'带缺图保存':'保存正文';
       $('uclip-setbtn').disabled=busy;elOut.disabled=busy;
       const edited=modified();$('edit-badge').hidden=!edited;$('edit-note').hidden=!edited;
       $('edit-note').textContent=cfg.outputFormat==='html'?'当前仅导出 HTML，编辑内容不会写入此次导出。':
@@ -1841,7 +2251,8 @@ ${clone.innerHTML}
           if(assets.has(src))img.src=assets.get(src);
           else if(!/^data:image\//i.test(src)){
             const placeholder=doc.createElement('p');placeholder.className='uclip-image-missing';
-            placeholder.textContent=(result.imageMode==='link'?'图片保留为原始链接：':'图片未保存：')+(img.alt || '正文图片');
+            const missing = img.dataset.uclipMissing;
+            placeholder.textContent=(missing?'图片 #'+missing+' 未保存：':'图片保留为原始链接：')+(img.alt || '正文图片');
             img.replaceWith(placeholder);
           }
         });
@@ -1857,7 +2268,7 @@ ${clone.innerHTML}
         $('read-empty').hidden=false;$('read-empty').textContent='预览不可用，请切换到编辑内容核对。';
       }
     }
-    async function showResult(result) {
+    async function showResult(result, scene = pageScene()) {
       current=result;captureKey=configKey();elPreview.value=result.md;elInfo.textContent=result.via;
       $('review-title').textContent=result.meta.title || '未命名剪藏';
       $('review-count').textContent='约 '+result.meta.wordCount+' 字 · '+result.imageSummary.total+' 张图片';
@@ -1867,7 +2278,14 @@ ${clone.innerHTML}
       const source=document.createElement('a');source.href=result.meta.url;source.target='_blank';source.rel='noopener noreferrer';
       source.textContent=(detail.textContent?' · ':'')+(result.meta.domain || hostOf(result.meta.url) || '原文');
       $('review-source').appendChild(source);
-      const selected=result.via==='selection';$('scope-label').textContent=selected?'已选中的正文':result.via==='manual:page'?'整页内容':'自动识别正文';
+      const selected=result.via==='selection';
+      $('scope-label').textContent=({selection:'已选中的正文','manual:page':'整页内容',
+        thread:'同作者串文',candidate:'已选正文'})[result.via] || '自动识别正文';
+      $('scope-extra').hidden=false;$('scope-thread').hidden=!scene.thread?.length;
+      const edges = $('preview-edges');
+      edges.textContent = result.edges?.length ? '开头 · ' + result.edges[0] +
+        (result.edges.length > 1 ? '\n结尾 · ' + result.edges.at(-1) : '') : '';
+      edges.hidden = !edges.textContent;
       $('scope-help').textContent=selected?'只保留选中的范围；可在原网页重新选择。':'范围不对？在原网页选中文字后重剪。';
       $('uclip-clip').textContent='重新剪藏';$('replace-gate').hidden=true;
       const warnings=[...(result.warnings || [])];
@@ -1977,9 +2395,6 @@ ${clone.innerHTML}
           <option value="0">不提醒</option>
         </select>
 
-        <label>图片附件目录名</label>
-        <input id="s_sub" type="text">
-
         <div class="uclip-row" style="margin-top:12px">
           <button class="uclip-act pri" id="s_save">保存设置</button>
           <button class="uclip-act" id="s_reset">恢复默认</button>
@@ -2009,7 +2424,6 @@ ${clone.innerHTML}
       $('#s_apimi').value = cfg.apiMaxItems;
       $('#s_apidl').value = cfg.apiDelay;
       $('#s_dedupe').value = cfg.dedupe ? '1' : '0';
-      $('#s_sub').value = cfg.saveSubfolder;
 
       $('#s_save').onclick = () => {
         cfg.floatingBtn = $('#s_floating').value === '1';
@@ -2022,7 +2436,6 @@ ${clone.innerHTML}
         cfg.apiMaxItems = Math.max(10, Number($('#s_apimi').value) || DEFAULTS.apiMaxItems);
         cfg.apiDelay = Math.max(600, Number($('#s_apidl').value) || DEFAULTS.apiDelay);
         cfg.dedupe = $('#s_dedupe').value === '1';
-        cfg.saveSubfolder = escFilename($('#s_sub').value || DEFAULTS.saveSubfolder);
         saveCfg();
         status('设置已保存', 'ok');
         box.classList.remove('on');elOut.value=cfg.outputFormat;updateControls();updateFloatingButton();
@@ -2042,16 +2455,41 @@ ${clone.innerHTML}
 
 
     function clearScope() { $('scope-choice').hidden = true; }
-    function chooseScope(collection) {
+    function chooseScope(scene, thread = false) {
       const url = location.href;
-      const action = $('scope-action');
+      const action = $('scope-action'), options = $('scope-options');
+      const entries = thread ? scene.thread || [] : scene.candidates || [];
+      const submit = mode => location.href === url ? requestClip(null,mode) : requestClip();
       $('scope-choice').hidden = false;
-      action.textContent = collection ? '收集多条帖子' : '剪藏整页';
-      warn(collection ? '请选择剪藏范围。' : '未能定位正文，请选择剪藏范围。');
-      action.onclick = () => {
-        if (location.href !== url) return requestClip();
-        return requestClip(null, collection ? 'collection' : 'page');
-      };
+      options.replaceChildren();
+      $('scope-instruction').textContent = thread ? '勾选要保存的同作者帖子，按页面顺序预览。' :
+        entries.length ? '选择一条正文核对，或在原网页选中至少 20 字后重剪。' :
+        '可在原网页选中至少 20 字后重剪。';
+      $('scope-whole').hidden = !(entries.length || scene.collection);
+      action.hidden = !thread && entries.length > 0;
+      action.disabled = false;
+      action.textContent = thread ? '预览选中串文' : scene.collection ? '收集多条帖子' : '剪藏整页';
+      const checked = [];
+      const update = () => { action.disabled = checked.filter(c=>c.input.checked).length < 2; };
+      const threadTarget = location.pathname.match(/\/status\/(\d+)/)?.[1];
+      for (const entry of entries) {
+        const preview = entry.node.textContent.trim().replace(/\s+/g,' ').slice(0,90) || '图片正文';
+        const label = [entry.author || entry.authorId,entry.id && '#' + entry.id,preview].filter(Boolean).join(' · ');
+        if (thread) {
+          const row = document.createElement('label'), input = document.createElement('input');
+          input.type = 'checkbox'; input.checked = entry.id === threadTarget; input.disabled = input.checked;
+          input.onchange = update;
+          checked.push({input,entry}); row.append(input,document.createTextNode(label)); options.appendChild(row);
+        } else {
+          const button = document.createElement('button');
+          button.type = 'button'; button.className = 'uclip-act'; button.textContent = label;
+          button.onclick = () => submit({type:'candidate',entries:[entry]}); options.appendChild(button);
+        }
+      }
+      if (thread) update();
+      action.onclick = () => submit(thread ? {type:'thread',entries:checked.filter(c=>c.input.checked).map(c=>c.entry)} :
+        scene.collection ? 'collection' : 'page');
+      warn(entries.length || scene.collection ? '请选择剪藏范围。' : '未能定位正文，请选择剪藏范围。');
     }
     return {build,status,warn,ok,showResult,toggle,setBusy,requestClip,clearScope,chooseScope};
   })();
@@ -2084,7 +2522,7 @@ ${clone.innerHTML}
     getLastClip: () => state.lastClip,
     ADAPTERS,
     cfg,
-    version: '1.4.0'
+    version: '1.5.0'
   };
   log('已启动 · 适配器', ADAPTERS.map(a => a.name).join(', '));
 })();

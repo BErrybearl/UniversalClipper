@@ -17,7 +17,7 @@ function edit(h,text){const element=query(h,'uclip-preview');element.value+=text
 (async()=>{
   await test('首次打开尚未提取时不能导出空结果',async()=>{
     const h=makeHarness(article);
-    try{assert.equal(h.api.version,'1.4.0');assert.ok(query(h,'uclip-openmd').disabled);assert.ok(query(h,'edit-tab').disabled);
+    try{assert.equal(h.api.version,'1.5.0');assert.ok(query(h,'uclip-openmd').disabled);assert.ok(query(h,'edit-tab').disabled);
       assert.equal(query(h,'read-frame').getAttribute('sandbox'),'');assert.equal(h.downloads.length,0);}
     finally{h.close();}
   });

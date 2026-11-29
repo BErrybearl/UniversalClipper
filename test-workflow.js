@@ -3,6 +3,12 @@ const {crc32}=require('node:zlib');
 const {makeHarness}=require('./test-harness');
 const text='正文讨论产业发展与长期研究，完整保留重要论据和具体案例。'.repeat(18);
 const png=Buffer.from('89504e470d0a1a0a00000000','hex');
+
+function tweet(id,handle,body,extra='') {
+ return '<article data-testid="tweet"><div data-testid="User-Name"><a href="/'+handle+'"><span>'+handle+'作者</span></a></div>'+
+   '<a href="/'+handle+'/status/'+id+'"><time datetime="2026-11-20T02:00:00Z">11月20日</time></a>'+
+   '<div data-testid="tweetText">'+body+'</div>'+extra+'</article>';
+}
 let pass=0;
 async function test(name,fn) {
  try {await fn();pass++;console.log('PASS '+name);}
@@ -225,5 +231,174 @@ async function readZip(blob){
   url:'https://xueqiu.com/123456789',mode:'collection',cfg:{apiPaging:true,apiDelay:0,apiMaxPages:1},
   fetch:async()=>({ok:true,json:async()=>({list:[{id:100,article:'<p>'+text+'</p>',user:{id:'123456789'}}]})})
  },(h,r)=>{assert.ok(r.md.includes('https://xueqiu.com/123456789/100'));assert.ok(r.warnings.some(x=>x.includes('翻页上限')));}));
+
+ await test('微信正文排除互动与推荐，保留作者、图注、音频和文末署名',()=>capture(
+  '<h1 id="activity-name">微信目标标题</h1><a id="js_name">公众号名称</a><span id="js_author_name">撰稿作者</span>'+
+  '<div id="js_content"><p>微信首段'+text+'</p><figure><img data-src="/body.png"><figcaption>正文图注</figcaption></figure>'+
+  '<mpvoice name="采访录音" author="声音署名" src="/audio.mp3"></mpvoice><p>图片及本文署名</p>'+
+  '<div id="js_read_area3">互动区污染</div><div class="wx_follow">关注污染</div><div id="js_recommend_area">推荐污染</div></div>',
+  {url:'https://mp.weixin.qq.com/s/local-test'},(h,r)=>{
+   assert.equal(r.meta.title,'微信目标标题');assert.equal(r.meta.author,'撰稿作者');
+   assert.match(r.md,/正文图注/);assert.match(r.md,/采访录音 · 声音署名/);assert.match(r.md,/audio\.mp3/);
+   assert.match(r.md,/图片及本文署名/);assert.doesNotMatch(r.md,/污染/);
+   assert.match(h.w.document.querySelector('#preview-edges').textContent,/开头 · 微信首段/);
+   assert.match(h.w.document.querySelector('#preview-edges').textContent,/结尾 · .*图片及本文署名/);
+  }));
+ await test('微博单帖按ID选全文，转发正文与主体分开，旁帖不进入结果',()=>capture(
+  '<article mid="502"><div node-type="feed_list_content">相邻帖子污染</div></article>'+
+  '<article mid="501"><span data-testid="weibo-author">发布者</span><div node-type="feed_list_content">折叠摘要污染</div>'+
+  '<div node-type="feed_list_content_full">微博展开后完整正文</div>'+
+  '<div node-type="feed_list_forwardContent"><div node-type="feed_list_content">转发正文</div></div></article>',
+  {url:'https://weibo.com/detail/501'},(h,r)=>{
+   assert.equal(r.meta.author,'发布者');assert.equal(r.meta.postId,'501');
+   assert.match(r.md,/微博展开后完整正文/);assert.match(r.md,/> 转发原文[\s\S]+> 转发正文/);
+   assert.doesNotMatch(r.md,/污染/);
+  }));
+ await test('微博文章卡片页只取正文且保留长文标题',()=>capture(
+  '<article class="WB_artical"><h1>微博长文标题</h1><div class="author">原作者</div>'+
+  '<div id="article_content"><p>微博长文正文</p><div class="related">推荐污染</div></div></article>',
+  {url:'https://card.weibo.com/article/m/show/id/230940123'},(h,r)=>{
+   assert.equal(r.meta.title,'微博长文标题');assert.equal(r.meta.type,'article');
+   assert.equal(r.meta.postId,'230940123');assert.equal(r.meta.author,'原作者');
+   assert.match(r.md,/微博长文正文/);assert.doesNotMatch(r.md,/推荐污染/);
+  }));
+ await test('X 匹配当前帖并保留引用，折叠正文会注明',()=>capture(
+  tweet('41','other','旁帖污染')+tweet('42','sample','长帖当前可读正文',
+   '<a data-testid="tweet-show-more-link" href="/sample/status/42">显示更多</a>'+
+   '<div data-testid="quoteTweet"><div data-testid="User-Name">引用作者</div>'+
+   '<a href="/quoted/status/99"><time>日期</time></a><div data-testid="tweetText">引用正文</div></div>'+
+   '<div role="group">互动污染</div>'),
+  {url:'https://x.com/sample/status/42'},(h,r)=>{
+   assert.equal(r.meta.postId,'42');assert.equal(r.meta.authorId,'sample');
+   assert.match(r.md,/> 引用原帖[\s\S]+quoted\/status\/99[\s\S]+> 引用正文/);
+   assert.match(r.md,/当前页面可读/);assert.doesNotMatch(r.md,/旁帖污染|互动污染|显示更多/);
+  }));
+ await test('X 状态地址中优先取已展开的 Article，阅读地址也能匹配',async()=>{
+  const article='<div data-testid="twitterArticleReadView"><h1>完整 Article 标题</h1>'+
+   '<div data-testid="twitterArticleRichTextView"><p>Article 正文段落</p></div></div>';
+  for (const [url,html] of [['https://x.com/sample/status/42',tweet('42','sample','摘要污染',article)],
+    ['https://x.com/i/article/101',article]]) {
+   await capture(html,{url},(h,r)=>{
+    assert.equal(r.meta.type,'article');assert.equal(r.meta.title,'完整 Article 标题');
+    assert.match(r.md,/Article 正文段落/);assert.doesNotMatch(r.md,/摘要污染/);
+   });
+  }
+ });
+ await test('X 串文需明确勾选，只有同作者候选且保持页面顺序',async()=>{
+  const h=makeHarness(tweet('41','sample','第一条串文')+tweet('42','sample','当前目标帖')+
+   tweet('43','other','陌生评论污染')+tweet('44','sample','第三条串文'),
+   {url:'https://x.com/sample/status/42'});
+  const q=id=>h.w.document.querySelector('#'+id);
+  try {
+   await h.api.clip();assert.match(h.api.getLastClip().md,/当前目标帖/);
+   assert.doesNotMatch(h.api.getLastClip().md,/第一条串文|第三条串文/);
+   q('scope-thread').onclick();
+   const options=[...q('scope-options').querySelectorAll('input')];
+   assert.equal(options.length,3);assert.ok(options[1].checked);
+   assert.ok(q('scope-action').disabled);assert.doesNotMatch(q('scope-options').textContent,/陌生评论污染/);
+   options[0].checked=true;options[0].onchange();
+   await q('scope-action').onclick();
+   const r=h.api.getLastClip();
+   assert.equal(r.via,'thread');assert.equal(r.meta.itemCount,2);
+   assert.match(r.md,/第一条串文[\s\S]+当前目标帖/);
+   assert.doesNotMatch(r.md,/第三条串文|陌生评论污染/);
+   assert.match(q('scope-label').textContent,/串文/);
+   assert.equal(h.downloads.length,0);
+  } finally {h.close();}
+ });
+ await test('知乎问题多回答列候选，选择后仅保留该回答和独立链接',async()=>{
+  const answer=(id,name,content)=>'<div class="AnswerItem" data-answer-id="'+id+'">'+
+   '<div class="AuthorInfo-name">'+name+'</div><div class="RichContent-inner">'+content+'</div></div>';
+  const h=makeHarness('<h1>问题标题</h1>'+answer('12','甲','甲方回答')+answer('15','乙','乙方回答'),
+   {url:'https://www.zhihu.com/question/111'});
+  try {
+   await h.api.clip();assert.equal(h.api.getLastClip(),null);
+   const buttons=h.w.document.querySelectorAll('#scope-options button');
+   assert.equal(buttons.length,2);assert.match(buttons[1].textContent,/乙 · #15/);
+   await buttons[1].onclick();const r=h.api.getLastClip();
+   assert.equal(r.meta.author,'乙');assert.equal(r.meta.postId,'15');
+   assert.equal(r.meta.url,'https://www.zhihu.com/question/111/answer/15');
+   assert.match(r.md,/乙方回答/);assert.doesNotMatch(r.md,/甲方回答/);
+  } finally {h.close();}
+ });
+ await test('知乎专栏只取专栏正文，雪球 DOM 单帖保留ID',async()=>{
+  await capture('<article class="Post"><h1 class="Post-Title">专栏标题</h1><div class="AuthorInfo-name">专栏作者</div>'+
+   '<div class="Post-RichTextContainer"><div class="RichText">专栏正文</div></div>'+
+   '<div class="comments">专栏评论污染</div></article>',{url:'https://zhuanlan.zhihu.com/p/123'},(h,r)=>{
+    assert.equal(r.meta.title,'专栏标题');assert.equal(r.meta.postId,'123');assert.equal(r.meta.author,'专栏作者');
+    assert.match(r.md,/专栏正文/);assert.doesNotMatch(r.md,/评论污染/);
+   });
+  await capture('<article data-status-id="16"><div class="status-name">雪球作者</div><div class="status-content">雪球目标帖</div></article>'+
+   '<article data-status-id="17"><div class="status-content">相邻雪球帖污染</div></article>',
+   {url:'https://xueqiu.com/123456789/16'},(h,r)=>{
+    assert.equal(r.meta.postId,'16');assert.equal(r.meta.author,'雪球作者');
+    assert.match(r.md,/雪球目标帖/);assert.doesNotMatch(r.md,/污染/);
+   });
+ });
+ await test('已标识为其他帖的唯一候选也不会降级保存成目标正文',async()=>{
+  for (const [url,html] of [
+   ['https://x.com/sample/status/98',tweet('99','sample',text)],
+   ['https://weibo.com/detail/98','<article mid="99"><div node-type="feed_list_content">'+text+'</div></article>'],
+   ['https://www.zhihu.com/question/10/answer/98','<article class="AnswerItem" data-answer-id="99"><div class="RichText">'+text+'</div></article>'],
+   ['https://xueqiu.com/123/98','<article data-status-id="99"><div class="status-content">'+text+'</div></article>']
+  ]) {
+   const h=makeHarness(html,{url});
+   try {await h.api.clip();assert.equal(h.api.getLastClip(),null);assert.equal(h.w.document.querySelector('#scope-choice').hidden,false);}
+   finally {h.close();}
+  }
+ });
+ await test('优先高清并保留实际格式，二进制相同的不同地址只存一次',()=>capture(
+  '<article><h1>附件名样例</h1><p>'+text+'</p>'+
+  '<img src="https://img.example/small.jpg" srcset="https://img.example/medium.jpg 400w, https://img.example/large.jpg 1200w">'+
+  '<img src="https://img.example/twin.png"><img src="https://img.example/animation.png">'+
+  '<pre><code>![文档示例](https://img.example/code.png)</code></pre></article>',
+  {cfg:{imageMode:'local'},gmRequest:d=>{
+   if (d.url.endsWith('animation.png')) d.onload({status:200,response:new Blob(['GIF89a'],{type:'image/gif'}),
+    responseHeaders:'content-type: image/gif'});
+   else imageOK(d);
+  }},async(h,r)=>{
+   assert.ok(h.requests.some(d=>d.url.endsWith('large.jpg')));
+   assert.ok(!h.requests.some(d=>/\/(?:small\.jpg|medium\.jpg|code\.png)$/.test(d.url)));
+   assert.match(r.md,/!\[文档示例\]\(https:\/\/img\.example\/code\.png\)/);
+   assert.equal(r.imageSummary.total,3);assert.equal(r.imageSummary.localized,3);
+   assert.equal(r.assets.length,2);assert.match(r.assets[0].name,/^img01\.png$/);assert.match(r.assets[1].name,/^img03\.gif$/);
+   const first=encodeURI(r.assets[0].path);
+   assert.equal(r.md.split(first).length-1,2);
+   await h.export();const files=await readZip(h.downloads[0].blob);
+   const mdName=[...files.keys()].find(name=>name.endsWith('.md'));
+   assert.ok(r.assets.every(a=>a.path.startsWith(mdName.slice(0,-3)+'.assets/')));
+   assert.deepEqual(files.get(r.assets[0].path),png);
+   assert.equal(files.get(r.assets[1].path).toString(),'GIF89a');
+  }));
+ await test('缺图原位编号，允许带缺图保存，重试只请求失败图片并保留编辑',async()=>{
+  let available=false;
+  const h=makeHarness('<article><p>'+text+'</p>'+
+   '<p>第一图前</p><img src="https://pbs.twimg.com/media/missing?format=png&name=small" alt="第一张"><p>第一图后</p>'+
+   '<img src="https://img.example/saved.png"><img src="https://img.example/always.png"><p>正文结束。</p></article>',
+   {cfg:{imageMode:'local'},gmRequest:d=>{
+     if (d.url.includes('saved.png') || (available && d.url.includes('name=orig'))) imageOK(d);
+     else d.onerror();
+   }});
+  const q=id=>h.w.document.querySelector('#'+id);
+  try {
+   await h.api.clip();const first=h.api.getLastClip();
+   assert.equal(first.imageSummary.failed,2);
+   assert.match(first.md,/第一图前[\s\S]+name=small\)（图片 #01 未保存）[\s\S]+第一图后/);
+   assert.match(first.md,/always\.png\)（图片 #03 未保存）/);
+   assert.match(q('read-frame').srcdoc,/图片 #01 未保存/);
+   assert.equal(q('uclip-openmd').textContent,'带缺图保存');
+   await h.export();assert.equal(h.downloads.length,1);
+   q('uclip-preview').value=first.md+'\n保留用户补充。';
+   available=true;h.requests.length=0;
+   await q('retry-images').onclick();const current=h.api.getLastClip();
+   assert.equal(current.imageSummary.failed,1);
+   assert.equal(current.assets.length,1);assert.equal(current.assets[0].path,first.assets[0].path);
+   assert.match(q('uclip-preview').value,/保留用户补充/);
+   assert.doesNotMatch(q('uclip-preview').value,/#01 未保存|name=small/);
+   assert.match(q('uclip-preview').value,/#03 未保存/);
+   assert.ok(h.requests.some(d=>d.url.includes('name=orig')));
+   assert.ok(!h.requests.some(d=>d.url.includes('saved.png')));
+  } finally {h.close();}
+ });
  console.log('工作流通过 '+pass+' / 失败 0');
 })().catch(e=>{console.error(e);process.exitCode=1;});
