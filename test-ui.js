@@ -17,7 +17,7 @@ function edit(h,text){const element=query(h,'uclip-preview');element.value+=text
 (async()=>{
   await test('首次打开尚未提取时不能导出空结果',async()=>{
     const h=makeHarness(article);
-    try{assert.equal(h.api.version,'1.3.0');assert.ok(query(h,'uclip-openmd').disabled);assert.ok(query(h,'edit-tab').disabled);
+    try{assert.equal(h.api.version,'1.4.0');assert.ok(query(h,'uclip-openmd').disabled);assert.ok(query(h,'edit-tab').disabled);
       assert.equal(query(h,'read-frame').getAttribute('sandbox'),'');assert.equal(h.downloads.length,0);}
     finally{h.close();}
   });
@@ -69,10 +69,10 @@ function edit(h,text){const element=query(h,'uclip-preview');element.value+=text
       const preview=query(h,'read-frame').srcdoc;assert.ok(preview.includes('data:image/png;base64,'));assert.ok(preview.includes("default-src 'none'"));
     }finally{h.close();}
   });
-  await test('提取失败仍保留上一次可导出的正文',()=>withCapture({},async(h,r)=>{
+  await test('未能定位正文时仍保留上一次可导出的正文',()=>withCapture({},async(h,r)=>{
     h.w.document.querySelector('article').replaceChildren();await h.api.clip();
     assert.equal(h.api.getLastClip(),r);assert.equal(query(h,'uclip-preview').value,r.md);
-    assert.ok(query(h,'uclip-status').textContent.includes('失败'));await h.export();assert.equal(h.downloads.length,1);
+    assert.match(query(h,'uclip-status').textContent,/未能定位正文/);await h.export();assert.equal(h.downloads.length,1);
   }));
   console.log('界面通过 '+passed+' / 失败 0');
 })().catch(error=>{console.error(error.stack);process.exitCode=1;});

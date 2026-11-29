@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         万能剪藏 · Universal Clipper
 // @namespace    https://github.com/BErrybearl/UniversalClipper
-// @version      1.3.0
+// @version      1.4.0
 // @description  通用网页剪藏：一键把文章、社区帖、文档、论坛内容转为本地 Markdown（含完整元数据与图片本地化）。内置站点适配器，可扩展。
 // @author       BErrybearl
 // @match        *://*/*
@@ -288,16 +288,20 @@
    * 可以是同步对象，也可以是 Promise（用于接入需要网络请求的站点接口，
    * 如雪球 user_timeline.json 翻页）。
    */
-  async function extractContent(adapter) {
+  async function extractContent(adapter, mode = 'auto', scene = pageScene()) {
+    if (mode === 'page') return { el: cleanContent(document.body, adapter), via: 'manual:page',
+      confidence: 0.2, warnings: ['已按你的选择提取整页，请核对范围。'] };
     const selection = window.getSelection && window.getSelection();
-    if (selection && selection.rangeCount && selection.toString().trim().length >= 20 &&
+    if (mode === 'auto' && selection && selection.rangeCount && selection.toString().trim().length >= 20 &&
         !isNoiseElement(selection.anchorNode && selection.anchorNode.parentElement)) {
       const holder = document.createElement('div');
       holder.appendChild(selection.getRangeAt(0).cloneContents());
       const clean = cleanContent(holder, adapter);
       if (textLen(clean) >= 20) return { el: clean, via: 'selection', confidence: 1, warnings: [] };
     }
-    if (adapter && typeof adapter.source === 'function') {
+    if (scene.collection && mode === 'auto') return null;
+    const useSource = mode === 'collection' || scene.postId || adapter?.name !== '雪球';
+    if (useSource && typeof adapter?.source === 'function') {
       try {
         const custom = await adapter.source(adapter);
         if (custom && Array.isArray(custom.items) && custom.items.length) {
@@ -305,6 +309,11 @@
             confidence: 1, warnings: custom.warnings || [], coverage: custom.coverage || 'source' };
         }
       } catch (e) { log('adapter source failed:', e); }
+    }
+    if (mode === 'collection') return null;
+    if (scene.detail) {
+      if (!scene.node) return null;
+      return { el: cleanContent(scene.node, adapter), via: 'detail', confidence: 0.95, warnings: [] };
     }
     const bestFrom = (sel, min) => {
       let nodes;
@@ -341,8 +350,7 @@
     }
     if (best && bestScore > 30) return { el: best, via: 'heuristic',
       confidence: Math.min(bestScore/100,0.7), warnings: ['正文由通用规则识别，请核对范围。'] };
-    return { el: body, via: 'fallback:body', confidence: 0.2,
-      warnings: ['未能定位正文，已提取清理后的整页内容；建议选中文字后重新剪藏。'] };
+    return null;
   }
 
   /** 从 JSON-LD / OpenGraph 提取文章正文（很多新闻站直接给 articleBody） */
@@ -570,16 +578,18 @@
     return '';
   }
 
-  function extractMeta(adapter, ldMeta) {
+  function extractMeta(adapter, ldMeta, scope = document) {
     const m = Object.assign({}, ldMeta || {});
+    const adapterMeta = adapter?.meta?.(scope);
 
-    // OpenGraph 优先
+    // 单条回答使用该回答的作者与日期，其他页面优先使用页面元数据。
     const og = n => firstText(document, [`meta[property="og:${n}"]`, `meta[name="og:${n}"]`]);
 
     m.title = m.title || og('title') || firstText(document, ['h1']) || document.title || '';
     m.title = m.title.trim();
 
     m.author = m.author
+      || (scope !== document && adapterMeta?.author)
       || og('article:author')
       || firstText(document, [
         'meta[name="author"]', 'meta[property="article:author"]',
@@ -594,17 +604,15 @@
 
     // 时间：优先结构化数据，其次 <time datetime>，再次适配器选择器
     m.datePublished = m.datePublished
+      || (scope !== document && adapterMeta?.datePublished)
       || firstText(document, ['meta[property="article:published_time"]',
                               'meta[name="publishdate"]', 'meta[itemprop="datePublished"]'])
       || firstText(document, ['time[datetime]', 'time']);
     m.dateModified = m.dateModified
       || firstText(document, ['meta[property="article:modified_time"]']);
 
-    if (adapter && adapter.meta) {
-      const extra = adapter.meta();
-      for (const k in extra) {
-        if (extra[k] && !m[k]) m[k] = extra[k];
-      }
+    for (const [key, value] of Object.entries(adapterMeta || {})) {
+      if (value && !m[key]) m[key] = value;
     }
 
     m.url = location.href;
@@ -883,9 +891,9 @@ ${clone.innerHTML}
       match: /(?:^|\.)zhihu\.com/,
       content: ['.RichContent-inner', '.Post-RichTextContainer', '.QuestionAnswer-content',
                 '.RichText', 'article.Post', '.List-item .RichContent-inner'],
-      meta: () => ({
-        author: firstText(document, ['.AuthorInfo-name', '.Profile-name', '.name']),
-        datePublished: firstText(document, ['time[itemprop="dateCreated"]', '.ContentItem-time'])
+      meta: scope => ({
+        author: firstText(scope, ['.AuthorInfo-name', '.Profile-name', '.name']),
+        datePublished: firstText(scope, ['time[itemprop="dateCreated"]', '.ContentItem-time'])
       }),
       scroll: { container: '.ContentTimeline-list, .List' }
     },
@@ -944,7 +952,7 @@ ${clone.innerHTML}
       }),
       scroll: { container: '#timeline' },
 
-      // 雪球专属数据源：页面内嵌的 SNOWMAN_STATUS 全量 JSON。
+      // 雪球专属数据源：单帖按地址选中内嵌数据，批量模式读取当前列表。
       // 比 DOM 干净得多（标题/正文/时间/互动数齐全），是雪球的最优路径。
       //
       // 若开启设置里的「接口翻页」且本页没拿到内嵌数据，则退回同源接口分页取全量：
@@ -984,14 +992,19 @@ ${clone.innerHTML}
         };
 
         const direct = fromSnowman();
+        const detail = location.pathname.match(/^\/(\d+)\/(\d+)\/?$/);
+        if (detail) {
+          const item = direct && direct.find(item => String(item.id) === detail[2]);
+          return item ? { items: [item] } : null;
+        }
         if (direct || !cfg.apiPaging) return direct ? { items: direct } : null;
 
         // ---- 接口翻页 ----
-        const m = location.pathname.match(/\/(\d{6,})(?:$|\/(\d+))/);
+        const m = location.pathname.match(/^\/(?:u\/|column\/|c\/)?(\d+)\/?$/);
         const userId = m && m[1];
         if (!userId) return null;
 
-        const isColumn = /\/(?:column|c\/)/.test(location.pathname) || !!m[2];
+        const isColumn = /^\/(?:column|c)\//.test(location.pathname);
         const seen = new Set();
         const out = [];
         const warnings = [];
@@ -1195,6 +1208,58 @@ ${clone.innerHTML}
     return hits[0] || null;
   }
 
+  function pageScene() {
+    const host = location.hostname;
+    const path = location.pathname;
+    let selector;
+    let postId;
+    if (host === 'mp.weixin.qq.com' && /^\/s(?:\/[^/]+)?\/?$/.test(path)) {
+      selector = '#js_content, .rich_media_content';
+    } else if (/^(?:www\.)?xueqiu\.com$/.test(host)) {
+      const detail = path.match(/^\/\d+\/(\d+)\/?$/);
+      if (!detail) return { collection: /^\/(?:u\/|column\/|c\/)?\d+\/?$/.test(path) };
+      postId = detail[1];
+      selector = '.article__bd__detail, .status-content, .status-body, .detail-body';
+    } else if (/^(?:www\.)?zhihu\.com$/.test(host)) {
+      const answer = path.match(/^\/question\/\d+\/answer\/(\d+)\/?$/);
+      if (!answer) return {};
+      const items = [...document.querySelectorAll('.AnswerItem')];
+      const answerId = item => {
+        const canonical = item.querySelector('meta[itemprop="url"]')?.content;
+        const canonicalId = canonical?.match(/\/answer\/(\d+)(?:[/?#]|$)/)?.[1];
+        if (canonicalId) return canonicalId;
+        try { return JSON.parse(item.dataset.zop || '{}').itemId?.toString(); }
+        catch { return undefined; }
+      };
+      const owner = items.find(item => answerId(item) === answer[1]);
+      const root = owner || (items.length === 1 && !answerId(items[0]) ? items[0] : null);
+      const node = root && findVisibleBody(root, '.RichContent-inner, .RichText');
+      return { detail: true, node, root, canClip: Boolean(node) };
+    } else return {};
+    const node = findVisibleBody(document, selector);
+    const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+    const embeddedPosts = postId && pageWindow.SNOWMAN_STATUS;
+    const hasPost = Array.isArray(embeddedPosts) &&
+      embeddedPosts.some(item => item && String(item.id) === postId && (item.article || item.text));
+    return { detail: true, node, postId, hasPost, canClip: Boolean(node || hasPost) };
+  }
+
+  function findVisibleBody(root, selector) {
+    const nodes = [...root.querySelectorAll(selector)].filter(el => !isNoiseElement(el) &&
+      !el.closest('[hidden], [aria-hidden="true"]') && (el.textContent.trim() || el.querySelector('img')));
+    const roots = nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)));
+    return roots.length === 1 ? roots[0] : null;
+  }
+
+  function hasUnloadedImages(node) {
+    if (!node) return false;
+    return [...node.querySelectorAll('img')].some(img => {
+      const deferredSrc = img.dataset.src || img.dataset.original || img.dataset.lazySrc;
+      return (deferredSrc && absUrl(deferredSrc) !== img.src) ||
+        (img.getAttribute('loading') === 'lazy' && !img.complete);
+    });
+  }
+
   /** 识别正文里的 $SH600519$ / $2400.HK$ 这类股票标记（雪球常见） */
   function extractTickers(text) {
     if (!text) return [];
@@ -1229,7 +1294,7 @@ ${clone.innerHTML}
    *  剪藏主流程
    * ================================================================== */
 
-  async function clip() {
+  async function clip(mode = 'auto') {
     if (state.busy) { ui.warn('正在处理中，请稍候'); return; }
     state.busy = true; state.abort = false;
     ui.setBusy(true);ui.toggle(true);
@@ -1239,17 +1304,27 @@ ${clone.innerHTML}
       const selection = window.getSelection && window.getSelection();
       const selected = selection && selection.toString().trim().length >= 20 &&
         !isNoiseElement(selection.anchorNode && selection.anchorNode.parentElement);
-      if (cfg.autoScroll && !selected) {
+      const scene = pageScene();
+      const startUrl = location.href;
+      ui.clearScope();
+      if (mode === 'collection' && !scene.collection) return ui.warn('请在雪球个人主页或专栏选择多条收集。');
+      const shouldScroll = cfg.autoScroll && !selected && (mode === 'collection' ||
+        (mode === 'auto' && !scene.hasPost && hasUnloadedImages(scene.node)));
+      if (shouldScroll) {
         const scroll = await autoScroll(adapter);
         if (scroll.limited) warnings.push('滚动达到上限，懒加载内容可能未全部加载。');
       }
       ui.status('提取正文…');
-      const found = await extractContent(adapter);
-      if (!found) throw new Error('未能提取正文，请确认页面已加载完成');
+      if (location.href !== startUrl) return ui.warn('页面已切换，请在当前页面重新剪藏。');
+      const contentScene = pageScene();
+      const found = await extractContent(adapter, mode, contentScene);
+      if (location.href !== startUrl) return ui.warn('页面已切换，请在当前页面重新剪藏。');
+      if (!found && mode === 'collection') return ui.warn('未找到可收集的帖子，可选中正文后剪藏，或在设置中开启接口翻页。');
+      if (!found) return ui.chooseScope(contentScene.collection);
       warnings.push(...(found.warnings || []));
       let meta, contentEl, body, tickers = [];
       if (found.items && found.items.length) {
-        const items = found.items.map(o=>normalizeItem(o)).filter(x=>x.contentMd.length > 10);
+        const items = found.items.map(o=>normalizeItem(o)).filter(x => x.contentMd.length > (contentScene.postId ? 0 : 10));
         if (!items.length) throw new Error('自定义数据源返回的条目内容为空');
         const metas = items.map(it=>({
           title:it.title,url:it.url,domain:hostOf(it.url),author:it.author,authorId:it.authorId,
@@ -1297,8 +1372,8 @@ ${clone.innerHTML}
       } else {
         contentEl = cleanContent(found.el,adapter);
         body = found.rawMarkdown ? tidy(found.rawMarkdown) : html2md(contentEl);
-        if (!body || body.length < 20) throw new Error('正文内容过短，请选中文字后重试');
-        meta = extractMeta(adapter,found.meta);
+        if (!body || (!contentScene.detail && body.length < 20)) throw new Error('正文内容过短，请选中文字后重试');
+        meta = extractMeta(adapter, found.meta, contentScene.root || document);
         meta.clipVia = adapter ? adapter.name : '通用启发式';
         meta.extractVia = found.via;
         meta.wordCount = body.replace(/\s+/g,'').length;
@@ -1308,6 +1383,7 @@ ${clone.innerHTML}
       const images = await localizeImages(body,meta,{onProgress:(d,t)=>ui.status('图片处理 ' + d + '/' + t + '…')});
       if (images.failed.length) warnings.push(images.failed.length + ' 张图片未能保存，保留了远程链接。');
       if (cfg.imageMode === 'link' && images.total) warnings.push('保留了 ' + images.total + ' 张远程图片链接，离线可能无法显示。');
+      if (location.href !== startUrl) return ui.warn('页面已切换，请重新剪藏。');
       const prev = history[location.href];
       if (cfg.dedupe && prev) warnings.push('此页面于 ' + fmtDate(prev.at,true) + ' 已提取过，请注意重复。');
       meta.captureStatus = warnings.length || found.confidence < 0.75 ? 'needs-review' : 'captured';
@@ -1451,7 +1527,7 @@ ${clone.innerHTML}
 #uclip-panel .notice-head strong{font-weight:550}
 #uclip-panel #notice-detail{border:0;background:none;color:#815016;padding:0;font-size:11px;text-decoration:underline;text-underline-offset:3px}
 #uclip-panel #notice-list{padding-left:17px;margin:8px 0 0;font-size:11px;line-height:1.7}
-#uclip-panel #replace-gate p{font-size:11px;margin:3px 0 9px}
+#uclip-panel #replace-gate p,#uclip-panel #scope-choice p{font-size:11px;margin:3px 0 9px}
 #uclip-panel .gate-actions{display:flex;gap:8px}
 #uclip-panel .gate-actions button{padding:4px 9px;border:1px solid #d4bc93;border-radius:5px;font-size:11px;background:#fff;color:#744914}
 #uclip-panel .preview-deck{margin:0 20px;min-height:150px;flex:1 0 210px;display:flex;flex-direction:column;border:1px solid #e1e5eb;border-radius:8px;overflow:hidden}
@@ -1531,6 +1607,7 @@ ${clone.innerHTML}
 <div class="review-tools"><span id="scope-help">范围不对？在原网页选中文字后重剪。</span><span id="clip-slot"></span></div>
 </div>
 <div class="review-notice" id="review-notice" hidden><div class="notice-head"><strong id="notice-title"></strong><button id="notice-detail" type="button" aria-expanded="false">详情</button></div><ul id="notice-list" hidden></ul></div>
+<div id="scope-choice" class="review-notice" hidden><p>可选中至少 20 字正文后重新剪藏，或选择以下范围。</p><button type="button" id="scope-action" class="uclip-act"></button></div>
 <div id="replace-gate" class="review-notice" hidden><strong>正文有修改。</strong><p>重新提取会替换这些修改。</p><div class="gate-actions"><button type="button" id="replace-cancel">保留修改</button><button type="button" id="replace-confirm">替换并重剪</button></div></div>
 <div class="preview-deck">
 <div class="view-tabs" role="tablist" aria-label="核对方式"><button type="button" id="read-tab" role="tab" aria-selected="true" aria-controls="read-view">正文预览</button><button type="button" id="edit-tab" role="tab" aria-selected="false" aria-controls="edit-view">编辑内容</button><span id="edit-badge" hidden>已编辑</span></div>
@@ -1552,7 +1629,7 @@ ${clone.innerHTML}
       const style=document.createElement('style');style.textContent=CSS;document.head.appendChild(style);
       elBtn=document.createElement('button');elBtn.id='uclip-fab';elBtn.type='button';
       elBtn.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="m8.12 8.12 12.88 12.88M14 10l7-7M8.12 15.88 12 12"></path></svg>';
-      elBtn.title='Clip · 点击剪藏本页（'+cfg.shortcut+'）；拖动调整位置';
+      elBtn.title='Clip · 点击剪藏正文（'+cfg.shortcut+'）；拖动调整位置';
       elBtn.setAttribute('aria-label','Clip · 剪藏本页');
       elBtn.onclick=e=>{
         if(suppressEntryClick && e && e.detail!==0){suppressEntryClick=false;e.preventDefault();return;}
@@ -1618,7 +1695,7 @@ ${clone.innerHTML}
         $('notice-detail').setAttribute('aria-expanded',String(open));$('notice-detail').textContent=open?'收起':'详情';
       };
       $('replace-cancel').onclick=()=>{$('replace-gate').hidden=true;$('uclip-clip').focus();};
-      $('replace-confirm').onclick=()=>{$('replace-gate').hidden=true;return clip();};
+      $('replace-confirm').onclick=()=>{$('replace-gate').hidden=true;return clip(replacementMode);};
       document.addEventListener('keydown',e=>{
         if(e.key!=='Escape' || panel.style.display==='none')return;
         if(settings.classList.contains('on')){settings.classList.remove('on');$('uclip-setbtn').focus();}
@@ -1628,6 +1705,28 @@ ${clone.innerHTML}
       draggable(header,panel);
       switchView('read');updateControls();updateFloatingButton();
       window.addEventListener('resize',applyFloatingPosition);
+      if (/^(?:mp\.weixin\.qq\.com|(?:www\.)?(?:zhihu|xueqiu)\.com)$/.test(location.hostname)) {
+        let scheduled = false;
+        function refreshEntry() {
+          if (scheduled) return;
+          scheduled = true;
+          requestAnimationFrame(() => {
+            scheduled = false;
+            updateFloatingButton();
+          });
+        }
+        const observer = new MutationObserver(records => {
+          if (records.some(({target}) => !panel.contains(target) && !elBtn.contains(target))) refreshEntry();
+        });
+        observer.observe(document.body, { childList:true, subtree:true, characterData:true, attributes:true,
+          attributeFilter:['class','id','data-zop','hidden','aria-hidden','content'] });
+        window.addEventListener('popstate', refreshEntry);
+        window.navigation?.addEventListener('currententrychange', refreshEntry);
+        if (!window.navigation) {
+          let previous = location.href;
+          setInterval(() => { if (previous !== location.href) { previous = location.href; refreshEntry(); } }, 400);
+        }
+      }
       if(typeof GM_registerMenuCommand==='function'){
         GM_registerMenuCommand('剪藏本页（'+cfg.shortcut+'）',requestClip);
         GM_registerMenuCommand('查看剪藏结果',()=>toggle(true));
@@ -1635,7 +1734,7 @@ ${clone.innerHTML}
         GM_registerMenuCommand('显示 / 隐藏浮动入口',()=>{
           cfg.floatingBtn=!cfg.floatingBtn;saveCfg();updateFloatingButton();
           if(settings.dataset.built)settings.querySelector('#s_floating').value=cfg.floatingBtn?'1':'0';
-          status(cfg.floatingBtn?'已启用浮动入口':'已隐藏浮动入口，可用快捷键或菜单剪藏','ok');
+          status(cfg.floatingBtn?'将在可识别的正文页显示浮动入口':'已隐藏浮动入口，可用快捷键或菜单剪藏','ok');
         });
       }
     }
@@ -1661,7 +1760,7 @@ ${clone.innerHTML}
       elBtn.style.right='auto';elBtn.style.bottom='auto';
     }
     function updateFloatingButton(){
-      elBtn.style.display=cfg.floatingBtn && panel.style.display!=='flex'?'flex':'none';
+      elBtn.style.display=cfg.floatingBtn && panel.style.display!=='flex' && pageScene().canClip?'flex':'none';
       applyFloatingPosition();
     }
     function draggableEntry(){
@@ -1718,11 +1817,17 @@ ${clone.innerHTML}
       if(stale())warn('设置已更改，请重新剪藏后导出。');
     }
     function setBusy(value){busy=value;updateControls();}
-    function requestClip() {
+    let replacementMode = 'auto';
+    function requestClip(_event, mode = 'auto') {
       toggle(true);
       if(busy)return warn('正在处理中，请稍候');
-      if(modified()){$('replace-gate').hidden=false;$('replace-cancel').focus();return;}
-      return clip();
+      if (modified()) {
+        replacementMode = mode;
+        $('replace-gate').hidden = false;
+        $('replace-cancel').focus();
+        return;
+      }
+      return clip(mode);
     }
     async function renderPreview(result) {
       try {
@@ -1762,7 +1867,7 @@ ${clone.innerHTML}
       const source=document.createElement('a');source.href=result.meta.url;source.target='_blank';source.rel='noopener noreferrer';
       source.textContent=(detail.textContent?' · ':'')+(result.meta.domain || hostOf(result.meta.url) || '原文');
       $('review-source').appendChild(source);
-      const selected=result.via==='selection';$('scope-label').textContent=selected?'已选中的正文':'自动识别正文';
+      const selected=result.via==='selection';$('scope-label').textContent=selected?'已选中的正文':result.via==='manual:page'?'整页内容':'自动识别正文';
       $('scope-help').textContent=selected?'只保留选中的范围；可在原网页重新选择。':'范围不对？在原网页选中文字后重剪。';
       $('uclip-clip').textContent='重新剪藏';$('replace-gate').hidden=true;
       const warnings=[...(result.warnings || [])];
@@ -1782,7 +1887,7 @@ ${clone.innerHTML}
       if(!panel)return;panel.style.display=show?'flex':'none';
       updateFloatingButton();
       if(show && panel.style.left)constrainPanel(panel);
-      if(!show && cfg.floatingBtn)elBtn.focus();
+      if(!show && elBtn.style.display==='flex')elBtn.focus();
     }
     function constrainPanel(box) {
       if(box.style.display==='none')return;
@@ -1813,7 +1918,7 @@ ${clone.innerHTML}
       box.innerHTML = `
         <label>浮动剪藏入口</label>
         <select id="s_floating">
-          <option value="1">显示剪刀图标</option>
+          <option value="1">在可识别的正文页显示剪刀</option>
           <option value="0">隐藏（使用快捷键或脚本菜单）</option>
         </select>
         <div class="uclip-hint">点击图标直接剪藏；拖动可调整位置并跨页面保留。快捷键：Alt+Shift+S。</div>
@@ -1840,7 +1945,7 @@ ${clone.innerHTML}
 
         <label>自动滚动加载</label>
         <select id="s_scroll">
-          <option value="1">开启（尝试加载更多内容）</option>
+          <option value="1">开启（懒加载正文或多条收集）</option>
           <option value="0">关闭（短页面更快）</option>
         </select>
 
@@ -1852,6 +1957,7 @@ ${clone.innerHTML}
         <div class="uclip-hint">
           仅对提供了接口数据源的站点有效（目前是雪球）。开启后会按下面的页数与间隔请求，
           结果受页数与条数上限限制。默认关闭。
+          在雪球个人主页或专栏明确选择“收集多条帖子”后生效。
         </div>
 
         <label>翻页页数上限</label>
@@ -1935,7 +2041,19 @@ ${clone.innerHTML}
     }
 
 
-    return {build,status,warn,ok,showResult,toggle,setBusy,requestClip};
+    function clearScope() { $('scope-choice').hidden = true; }
+    function chooseScope(collection) {
+      const url = location.href;
+      const action = $('scope-action');
+      $('scope-choice').hidden = false;
+      action.textContent = collection ? '收集多条帖子' : '剪藏整页';
+      warn(collection ? '请选择剪藏范围。' : '未能定位正文，请选择剪藏范围。');
+      action.onclick = () => {
+        if (location.href !== url) return requestClip();
+        return requestClip(null, collection ? 'collection' : 'page');
+      };
+    }
+    return {build,status,warn,ok,showResult,toggle,setBusy,requestClip,clearScope,chooseScope};
   })();
 
   /* ============================ 快捷键 ============================ */
@@ -1966,7 +2084,7 @@ ${clone.innerHTML}
     getLastClip: () => state.lastClip,
     ADAPTERS,
     cfg,
-    version: '1.3.0'
+    version: '1.4.0'
   };
   log('已启动 · 适配器', ADAPTERS.map(a => a.name).join(', '));
 })();

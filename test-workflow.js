@@ -13,7 +13,7 @@ function imageOK(details){assert.equal(details.responseType,'blob');details.onlo
 });}
 async function capture(html,opts,fn){
  const h=makeHarness(html,opts);
- try {await h.api.clip();const r=h.api.getLastClip();assert.ok(r,h.w.document.querySelector('#uclip-status').textContent);await fn(h,r);}
+ try {await h.api.clip(opts?.mode);const r=h.api.getLastClip();assert.ok(r,h.w.document.querySelector('#uclip-status').textContent);await fn(h,r);}
  finally{h.close();}
 }
 async function readZip(blob){
@@ -146,10 +146,50 @@ async function readZip(blob){
    {'@type':'Article',headline:'主文章',articleBody:text},
    {'@type':'Article',headline:'推荐文章',articleBody:'推荐污染'+text.repeat(3)}
   ]})+'</script>',{},(h,r)=>{assert.equal(r.via,'json-ld');assert.ok(!r.md.includes('推荐污染'));assert.equal(r.meta.title,'主文章');}));
- await test('整页兜底明确标注待核对，并移除剪藏面板自身内容',()=>capture(
-  '<p>不足以命中正文识别的普通内容，但仍有二十字以上可以保存。</p>',{},
-  (h,r)=>{assert.equal(r.via,'fallback:body');assert.equal(r.meta.captureStatus,'needs-review');
-   assert.ok(!r.md.includes('导出 MD'));assert.ok(r.warnings.length);}));
+ await test('无法识别正文时等待选择，整页剪藏须点击确认', async () => {
+  const h = makeHarness('<p>不足以命中正文识别的普通内容，但仍有二十字以上可以保存。</p>',
+   {cfg:{autoScroll:true}});
+  try {
+   let scrolls = 0;
+   h.w.scrollBy = () => { scrolls++; };
+   await h.menus.find(menu => menu.name.includes('剪藏本页')).callback();
+   assert.equal(scrolls, 0);
+   assert.equal(h.api.getLastClip(), null);
+   assert.equal(h.w.document.querySelector('#scope-choice').hidden, false);
+   await h.w.document.querySelector('#scope-action').onclick();
+   const result = h.api.getLastClip();
+   assert.equal(result.via, 'manual:page');
+   assert.equal(result.meta.captureStatus, 'needs-review');
+   assert.doesNotMatch(result.md, /导出 MD|请选择剪藏范围/);
+  } finally { h.close(); }
+ });
+ await test('雪球时间线手动触发先选范围，确认后才请求，已有选区优先', async () => {
+  let requests = 0;
+  const h = makeHarness('<p id="selection">'+text+'</p>', {
+   url:'https://xueqiu.com/123456789', cfg:{apiPaging:true, apiMaxPages:1, apiDelay:0},
+   fetch:async () => {
+    requests++;
+    return {ok:true,json:async () => ({list:[{id:100,text:'明确选择多条收集后得到的正文。',user:{id:123456789}}]})};
+   }
+  });
+  try {
+   const trigger = h.menus.find(menu => menu.name.includes('剪藏本页')).callback;
+   await trigger();
+   assert.equal(requests, 0);
+   assert.equal(h.api.getLastClip(), null);
+   assert.match(h.w.document.querySelector('#scope-action').textContent, /收集多条/);
+   const selection = h.w.getSelection();
+   selection.selectAllChildren(h.w.document.querySelector('#selection'));
+   await trigger();
+   assert.equal(h.api.getLastClip().via, 'selection');
+   assert.equal(requests, 0);
+   selection.removeAllRanges();
+   await trigger();
+   await h.w.document.querySelector('#scope-action').onclick();
+   assert.equal(requests, 1);
+   assert.match(h.api.getLastClip().md, /明确选择多条收集后得到的正文/);
+  } finally { h.close(); }
+ });
  await test('嵌套列表和有序列表起始编号保留',async()=>{
   const h=makeHarness('');
   try{
@@ -159,15 +199,15 @@ async function readZip(blob){
  });
 
  await test('长页滚动到达底部才停止，非滚动容器回退窗口',async()=>{
-  const h=makeHarness('<div id="timeline"><article><p>'+text+'</p></article></div>',
-   {cfg:{autoScroll:true,scrollDelay:0,scrollMaxSteps:80}});
+  const h=makeHarness('<div id="timeline"><article id="js_content"><p>'+text+'</p><img loading="lazy" src="https://example.com/a.png"></article></div>',
+   {url:'https://mp.weixin.qq.com/s/test-article', cfg:{autoScroll:true,scrollDelay:0,scrollMaxSteps:80}});
   try{
    let top=0;const height=20000;
    Object.defineProperty(h.w.document.documentElement,'scrollHeight',{get:()=>height});
    Object.defineProperty(h.w,'innerHeight',{value:800});
    Object.defineProperty(h.w,'scrollY',{get:()=>top});
    h.w.scrollBy=(x,y)=>{top=Math.min(height-800,top+y);};
-   h.api.ADAPTERS.unshift({name:'测试容器',hosts:['example.com'],content:['article'],scroll:{container:'#timeline'}});
+   h.api.ADAPTERS.unshift({name:'测试容器',hosts:['mp.weixin.qq.com'],content:['article'],scroll:{container:'#timeline'}});
    await h.api.clip();const r=h.api.getLastClip();assert.ok(r);assert.equal(top,height-800);
    assert.ok(!r.warnings.some(x=>x.includes('滚动达到上限')));
    top=0;h.api.cfg.scrollMaxSteps=2;await h.api.clip();
@@ -175,14 +215,14 @@ async function readZip(blob){
   }finally{h.close();}
  });
  await test('接口翻页部分成功后失败仍保存内容并标注中断',()=>capture('',{
-  url:'https://xueqiu.com/123456789',cfg:{apiPaging:true,apiDelay:0,apiMaxPages:3},
+  url:'https://xueqiu.com/123456789',mode:'collection',cfg:{apiPaging:true,apiDelay:0,apiMaxPages:3},
   fetch:async path=>path.includes('page=1') ?
    {ok:true,json:async()=>({list:[{id:100,article:'<p>'+text+'</p>',user:{id:'123456789'}}]})} :
    {ok:false,status:429}
  },(h,r)=>{assert.ok(r.md.includes('正文讨论'));assert.ok(r.warnings.some(x=>x.includes('提前中断')));
    assert.equal(r.meta.captureStatus,'needs-review');assert.ok(r.md.includes('HTTP 429'));}));
  await test('接口达到页数上限明确标注并保留真实条目地址',()=>capture('',{
-  url:'https://xueqiu.com/123456789',cfg:{apiPaging:true,apiDelay:0,apiMaxPages:1},
+  url:'https://xueqiu.com/123456789',mode:'collection',cfg:{apiPaging:true,apiDelay:0,apiMaxPages:1},
   fetch:async()=>({ok:true,json:async()=>({list:[{id:100,article:'<p>'+text+'</p>',user:{id:'123456789'}}]})})
  },(h,r)=>{assert.ok(r.md.includes('https://xueqiu.com/123456789/100'));assert.ok(r.warnings.some(x=>x.includes('翻页上限')));}));
  console.log('工作流通过 '+pass+' / 失败 0');

@@ -223,8 +223,8 @@ async function main() {
     const w = d.window;
     const calls = [];
     const cfg = { apiPaging: true, apiMaxPages: 1, apiMaxItems: 100, apiDelay: 0 };
-    // /1247347556/409443228 这类带动态 id 的路径 → 视为专栏/单篇
-    const location = { pathname: '/1247347556/409443228', origin: 'https://xueqiu.com' };
+    // 专栏列表使用专栏接口，带两段数字的单帖详情不会翻页。
+    const location = { pathname: '/column/1247347556', origin: 'https://xueqiu.com' };
     const factory = new w.Function(
       'cfg', 'window', 'document', 'location', 'fetch', 'sleep', 'ui', 'log',
       'return (' + SRC_FN + ');'
