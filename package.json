@@ -4,7 +4,7 @@
   "description": "万能剪藏（浏览器内用户脚本）—— 核心逻辑与回归测试",
   "private": true,
   "scripts": {
-    "test": "node test-core.js && node test-snowman.js && node test-xueqiu-api.js && node test-workflow.js && node test-ui.js && node test-entry.js",
+    "test": "node tests/test-core.js && node tests/test-snowman.js && node tests/test-xueqiu-api.js && node tests/test-workflow.js && node tests/test-ui.js && node tests/test-entry.js",
     "setup": "npm ci --ignore-scripts"
   },
   "devDependencies": {

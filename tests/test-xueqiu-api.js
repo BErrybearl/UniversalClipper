@@ -16,7 +16,7 @@ const path = require('path');
 const { JSDOM } = require('jsdom');
 
 const SRC = fs.readFileSync(
-  path.join(__dirname, 'universal-clipper.user.js'), 'utf-8');
+  path.join(__dirname, '..', 'universal-clipper.user.js'), 'utf-8');
 
 /* ---------- 从真实源文件提取雪球 source 函数 ---------- */
 function extractXueqiuSource() {

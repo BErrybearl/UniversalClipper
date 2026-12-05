@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM, VirtualConsole } = require('jsdom');
-const SRC = fs.readFileSync(path.join(__dirname,'universal-clipper.user.js'),'utf8');
+const SRC = fs.readFileSync(path.join(__dirname, '..', 'universal-clipper.user.js'),'utf8');
 function makeHarness(html,opts={}) {
   const dom = new JSDOM('<!doctype html><html><head><title>测试文章</title></head><body>'+html+'</body></html>',{
     url:opts.url || 'https://example.com/article',runScripts:'outside-only',

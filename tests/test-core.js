@@ -7,7 +7,7 @@ const path = require('path');
 const { JSDOM } = require('jsdom');
 
 const SRC = fs.readFileSync(
-  path.join(__dirname, 'universal-clipper.user.js'), 'utf-8');
+  path.join(__dirname, '..', 'universal-clipper.user.js'), 'utf-8');
 
 /* ---------- 抽取内核纯函数（保持与源文件一致） ---------- */
 

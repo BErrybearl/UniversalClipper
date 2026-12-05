@@ -2,8 +2,7 @@
 
 ## 当前
 
-- 版本：[universal-clipper.user.js](universal-clipper.user.js) 1.5.0 试用版。安装、试用和开发步骤见 [README.md](README.md)。
-- 回退版本：[1.2.0 面板版](history/1.2.0/universal-clipper.user.js)、[1.1.0 技术修复版](history/1.1.0/universal-clipper.user.js)。设计参考：[浮动面板方案](designs/floating-panel/floating-panel.html)。
+- 版本：[universal-clipper.user.js](universal-clipper.user.js) 1.5.0 试用版。安装、试用和开发步骤见 [README.md](README.md)（历史版本 1.1.0/1.2.0 保留在 Git 历史中）。
 - 1.5.0 通过 115 项离线检查和 5 项独立入口与导出验收，覆盖正文范围、串文选择、附件去重和缺图重试。
 - 已知限制：未逐站验证真实登录页和雪球在线接口；正文识别不能保证所有网站正确，结果不确定时会给出提示。
 
